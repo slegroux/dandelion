@@ -437,7 +437,7 @@ def _consume_cells_dirty() -> bool:
 def _set_pending_stream(dialog: str, mid: str) -> None:
     with _STATE_LOCK:
         STATE["pending_stream"] = (dialog, mid)
-        _AI_EDITED_ANSWERS.discard((dialog, mid))   # a fresh answer replaces the edit
+        _AI_EDITED.pop(mid, None)               # a fresh answer replaces the edit
 
 
 class _Answer:
@@ -469,48 +469,15 @@ def _answer_pending(dialog: str, mid: str) -> bool:
         return STATE.get("pending_stream") == (dialog, mid) or (dialog, mid) in _ANSWERS
 
 
-# Answers whose stream generator is running RIGHT NOW. `pending_stream` holds only
-# the latest send, so with two overlapping streams it forgets the earlier one; this
-# set keeps every live one so an edit can't be overwritten when its stream finishes.
-_LIVE_ANSWER_STREAMS: set = set()
+# Answers the AI rewrote in place through the cell tools (`field="output"`): cell id ->
+# the text it wrote. Shown with an "edited by AI" badge while that is still the answer, so
+# a re-ask, a new cell type or the user's own edit ends it, and a rename doesn't. Held in
+# memory only: it marks a recent silent change, not a permanent provenance record.
+_AI_EDITED: dict[str, str] = {}
 
 
-def _stream_live_add(dialog: str, mid: str) -> None:
-    with _STATE_LOCK:
-        _LIVE_ANSWER_STREAMS.add((dialog, mid))
-
-
-def _stream_live_discard(dialog: str, mid: str) -> None:
-    with _STATE_LOCK:
-        _LIVE_ANSWER_STREAMS.discard((dialog, mid))
-
-
-# Answers the AI rewrote in place through the cell tools (`field="output"`). Shown
-# with an "edited by AI" badge until the user saves their own edit or re-asks. Held
-# in memory only: it marks a recent silent change, not a permanent provenance record.
-_AI_EDITED_ANSWERS: set = set()
-
-
-def _ai_edited_mark(dialog: str, mid: str) -> None:
-    with _STATE_LOCK:
-        _AI_EDITED_ANSWERS.add((dialog, mid))
-
-
-def _ai_edited_clear(dialog: str, mid: str) -> None:
-    with _STATE_LOCK:
-        _AI_EDITED_ANSWERS.discard((dialog, mid))
-
-
-def _ai_edited(dialog: str, mid: str) -> bool:
-    with _STATE_LOCK:
-        return (dialog, mid) in _AI_EDITED_ANSWERS
-
-
-def _answer_streaming(dialog: str, mid: str) -> bool:
-    """True from send until the answer's stream ends (pending_stream covers the gap
-    before the EventSource connects; the live set covers overlapping streams)."""
-    with _STATE_LOCK:
-        return STATE.get("pending_stream") == (dialog, mid) or (dialog, mid) in _LIVE_ANSWER_STREAMS
+def _ai_edited(m) -> bool:
+    return bool(m.output) and _AI_EDITED.get(m.id) == m.output
 
 
 def _set_pending_run(dialog: str, mid: str, run_id: str) -> None:
@@ -1194,9 +1161,9 @@ def _answer_view(m):
         bubble = Div(inner, cls="bubble md")
     badge = (Span("edited by AI", cls="tag ai-edited",
                   title="the AI rewrote this answer at your request; edit or re-ask to clear")
-             if _ai_edited(cur("dialog"), m.id) else "")
+             if _ai_edited(m) else "")
     return Div(Div(Span(who, cls="tag"), badge, cls="who"), bubble,
-               cls="answer", id=f"answer-{m.id}")
+               cls="answer", id=f"answer-{m.id}", **{"data-rev": _text_rev(m.output)})
 
 
 def _answer_edit(m):
@@ -1214,7 +1181,7 @@ def _answer_edit(m):
                     hx_target=f"#answer-{mid}", hx_swap="outerHTML")
     js = _focus_js(f"ans-{mid}")
     return Div(Div(Span("Edit answer", cls="tag"), save, cancel, cls="who"),
-               ta, Script(js), cls="answer", id=f"answer-{mid}")
+               ta, Script(js), cls="answer", id=f"answer-{mid}", **{"data-rev": _text_rev(m.output)})
 
 
 def _rendered_content(m):
@@ -1271,8 +1238,12 @@ def MsgRow(m, num=None):
 
 def _rev(m) -> str:
     """Changes with the cell's source: an open editor is only put back over the same text."""
+    return _text_rev(m.content)
+
+
+def _text_rev(text: str | None) -> str:
     import zlib
-    return f"{zlib.crc32((m.content or '').encode('utf-8', 'surrogatepass')):x}"
+    return f"{zlib.crc32((text or '').encode('utf-8', 'surrogatepass')):x}"
 
 
 def _fade_buttons(m):
@@ -3730,7 +3701,6 @@ def cell_run(id: str, content: str = ""):
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
     m = _msg_by_id(backend, cur("dialog"), id)
-    _ai_edited_clear(cur("dialog"), id)                 # a re-run replaces the edited answer
     _apply_selected_model(backend, cur("dialog"), m)    # picker is authoritative on run
     if m is not None and m.msg_type == "prompt" and _can_stream(backend, m.model):
         _set_pending_stream(cur("dialog"), id)          # re-ask, streamed live
@@ -3846,13 +3816,6 @@ def stream_answer(dialog: str, id: str):
     job = _join_answer(backend, dialog, m) if m is not None else None
 
     def gen():
-        _stream_live_add(dialog, id)
-        try:                                             # GeneratorExit (disconnect) lands here too
-            yield from run()
-        finally:
-            _stream_live_discard(dialog, id)
-
-    def run():
         if m is None:
             yield sse_message(Div(""), event="done")
             return
@@ -4050,7 +4013,7 @@ def _output_edit_refusal(backend, dialog: str, m, field: str):
                       "only a prompt cell has an AI answer to edit"}, 400)
     if not hasattr(backend, "update_output"):
         return _json({"ok": False, "error": "this backend can't edit AI answers"}, 400)
-    if _answer_streaming(dialog, m.id):
+    if _answer_pending(dialog, m.id):
         return _json({"ok": False, "error": f"cell {m.id}'s answer is still streaming; "
                       "try again once it finishes"}, 400)
     return None
@@ -4069,10 +4032,9 @@ def internal_cell_update(dialog: str, id: str, content: str = "", field: str = "
         return deny
     if field == "output":
         backend.update_output(dialog, id, content)
-        _ai_edited_mark(dialog, id)
+        _AI_EDITED[id] = m.output or ""
     else:
         backend.update(dialog, id, content)
-        _ai_edited_clear(dialog, id)                    # a source edit blanks the answer
     _mark_cells_dirty()
     return _json({"ok": True, "message": f"updated cell {id}"})
 
@@ -4096,10 +4058,9 @@ def internal_cell_str_replace(dialog: str, id: str, old: str = "", new: str = ""
         return _json({"ok": False, "error": f"old_str matches {n}× (must be unique)"}, 400)
     if field == "output":
         backend.update_output(dialog, id, src.replace(old, new))
-        _ai_edited_mark(dialog, id)
+        _AI_EDITED[id] = m.output or ""
     else:
         backend.update(dialog, id, src.replace(old, new))
-        _ai_edited_clear(dialog, id)                    # a source edit blanks the answer
     _mark_cells_dirty()
     return _json({"ok": True, "message": f"edited cell {id}"})
 
@@ -4153,7 +4114,6 @@ def cell_save(id: str, content: str = ""):
         return _gone(_NO_CELL)
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
-        _ai_edited_clear(cur("dialog"), id)             # a source edit blanks the answer
     return Stream()
 
 
@@ -4187,7 +4147,7 @@ def cell_answer_save(id: str, output: str = ""):
         return Stream()
     if hasattr(bk, "update_output"):
         bk.update_output(d, id, output)
-        _ai_edited_clear(d, id)         # now the user's own text
+        _AI_EDITED.pop(id, None)        # now the user's own text
     return _answer_view(m)
 
 
@@ -4210,7 +4170,6 @@ def cell_type(id: str, msg_type: str = "code", draft: str = None):
     _keep_draft(id, draft)
     if hasattr(backend, "set_type"):
         m = backend.set_type(cur("dialog"), id, msg_type)
-        _ai_edited_clear(cur("dialog"), id)             # the answer is reset with the type
         if m is not None:
             set_cur("editing", m.id)
             set_cur("focus_start", m.id)     # cursor at the start; 'nearest' scroll (no jump)
@@ -4308,7 +4267,6 @@ def cell_exec(id: str):
     """Re-run a cell's stored source without editing (the rendered-view Run/Ask)."""
     backend = STATE["backend"]
     m = _msg_by_id(backend, cur("dialog"), id)
-    _ai_edited_clear(cur("dialog"), id)                 # a re-run replaces the edited answer
     _apply_selected_model(backend, cur("dialog"), m)    # picker is authoritative on run
     if m is not None and m.msg_type == "prompt" and _can_stream(backend, m.model):
         # the previous answer stays stored until the new one replaces it

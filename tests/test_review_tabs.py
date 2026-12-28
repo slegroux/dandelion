@@ -196,3 +196,14 @@ def test_a_typed_answer_goes_with_split_and_copy(ui):
     assert b.messages("b")[-1].output == "mine too"
     r = c.post("/cell/answer/save", data={"id": "_gone", "output": "text"}, headers=_from("a"))
     assert r.status_code == 409
+
+
+def test_the_edited_by_ai_badge_follows_the_answer_not_the_name(ui):
+    b, c = ui
+    m = b.add("a", "why?", "prompt")
+    b.update_output("a", m.id, "by the AI")
+    app._AI_EDITED[m.id] = "by the AI"
+    c.post("/rename", data={"old": "a", "new": "a9"}, headers=_from("a"))
+    assert "edited by AI" in c.get("/open", params={"dialog": "a9"}).text
+    c.post("/cell/copy", data={"id": m.id, "target": "b", "answer": "mine"}, headers=_from("a9"))
+    assert "edited by AI" not in c.get("/open", params={"dialog": "a9"}).text

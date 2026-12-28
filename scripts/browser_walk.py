@@ -36,6 +36,22 @@ q = sys.stdin.read() if "--input-format" in sys.argv else sys.argv[-1]
 out = lambda **k: print(json.dumps(k), flush=True)
 if "FAIL" in q:
     print("not signed in", file=sys.stderr); sys.exit(1)
+def rewrite():                                  # edits the first answer with the real cell tools
+    import os, re, subprocess
+    c = json.load(open(sys.argv[sys.argv.index("--mcp-config") + 1]))["mcpServers"]["cells"]
+    p = subprocess.Popen([c["command"], *c["args"]], env={{**os.environ, **c["env"]}}, text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def call(i, method, **params):
+        p.stdin.write(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)) + "\n")
+        p.stdin.flush()
+        return p.stdout.readline()
+    call(1, "initialize", protocolVersion="2024-11-05", capabilities={{}}, clientInfo={{}})
+    cell = re.search(r"id=(_\w+)  type=prompt", call(2, "tools/call", name="list_cells", arguments={{}}))[1]
+    call(3, "tools/call", name="update_cell",
+         arguments=dict(cell_id=cell, field="output", content="rewritten by the AI"))
+    p.stdin.close(); p.wait(5)
+if "REWRITE" in q:
+    rewrite()
 text = "You asked something. **Answer** with code:\n\n```python\nanswer = 42\n```\n"
 if "stream-json" in sys.argv:
     out(type="stream_event", event={{"type": "content_block_start", "content_block": {{"type": "text"}}}})
@@ -277,6 +293,27 @@ def an_edited_answer_survives(pg, w):
     press(cell(pg, 0), "Split to code")                      # works on what is typed
     expect(pg.locator("#stream .row")).to_have_count(3)
     expect(cell(pg, 1)).to_contain_text("mine = 1")
+
+
+@step
+def the_ai_rewrites_an_answer(pg, w):
+    new_dialog(pg, w)
+    send(pg, "Why?", "prompt")
+    answer = cell(pg, 0).locator(".answer")
+    expect(answer.locator(".clickedit")).to_have_count(1)
+    answer.locator(".clickedit").click()                     # open, but nothing typed
+    expect(answer.locator("textarea")).to_be_focused()
+    send(pg, "REWRITE cell 1's answer", "prompt")
+    expect(answer.locator(".bubble")).to_have_text("rewritten by the AI")
+    expect(answer.locator(".ai-edited")).to_have_text("edited by AI")
+    answer.locator(".clickedit").click()
+    answer.locator("textarea").fill("my words")
+    send(pg, "REWRITE it again", "prompt")
+    expect(cell(pg, -1).locator(".answer .clickedit")).to_have_count(1)
+    expect(answer.locator("textarea")).to_have_value("my words")     # typed text wins
+    answer.get_by_role("button", name="Save").click()
+    expect(answer.locator(".bubble")).to_have_text("my words")
+    expect(answer.locator(".ai-edited")).to_have_count(0)
 
 
 @step

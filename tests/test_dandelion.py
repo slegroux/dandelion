@@ -1808,43 +1808,6 @@ def test_stream_route_emits_deltas_and_persists_output(monkeypatch):
     assert app.STATE["pending_stream"] is None           # cleared on completion
 
 
-def test_stream_route_clears_live_set_on_finish_error_and_disconnect(monkeypatch):
-    import asyncio
-    import dandelion.app as app
-    app.STATE["dialog"] = "stream/live"
-    b = app.STATE["backend"]
-    b.messages("stream/live")
-    m = b.add("stream/live", "q?", "prompt", model="claude-opus-high")
-    key = ("stream/live", m.id)
-
-    def drain(resp, stop_after=None):
-        async def go():
-            n = 0
-            async for _ in resp.body_iterator:
-                n += 1
-                assert key in app._LIVE_ANSWER_STREAMS   # live while running
-                if stop_after and n >= stop_after:
-                    await resp.body_iterator.aclose()    # client disconnect
-                    return
-        asyncio.run(go())
-
-    monkeypatch.setattr(app, "stream_claude", lambda *a, **k: iter(["a", "b"]))
-    drain(app.stream_answer("stream/live", m.id))
-    assert key not in app._LIVE_ANSWER_STREAMS           # finished
-
-    def boom(*a, **k):
-        yield "a"
-        raise RuntimeError("cli died")
-    monkeypatch.setattr(app, "stream_claude", boom)
-    with pytest.raises(RuntimeError):
-        drain(app.stream_answer("stream/live", m.id))
-    assert key not in app._LIVE_ANSWER_STREAMS           # error
-
-    monkeypatch.setattr(app, "stream_claude", lambda *a, **k: iter(["a", "b", "c"]))
-    drain(app.stream_answer("stream/live", m.id), stop_after=1)
-    assert key not in app._LIVE_ANSWER_STREAMS           # disconnect
-
-
 def test_stream_route_uses_codex_streamer(monkeypatch):
     import asyncio
     import dandelion.app as app
@@ -3096,21 +3059,21 @@ def test_internal_output_edit_refused_while_streaming():
 
 def test_internal_output_edit_refused_for_overlapping_live_stream():
     # pending_stream names only the LATEST send; an earlier answer still streaming
-    # must stay protected via the live set.
+    # must stay protected, also when no page follows it.
     app, client, tok = _mcp_client()
     bk = app.STATE["backend"]; d = "mcp/outlive"; bk.messages(d)
     a = _prompt_with_answer(bk, d)
     b = _prompt_with_answer(bk, d, question="q2?")
     prev = app.STATE.get("pending_stream")
     app.STATE["pending_stream"] = (d, b.id)
-    app._stream_live_add(d, a.id)
+    app._ANSWERS[(d, a.id)] = app._Answer(("q?", None))
     try:
         r = client.post("/internal/cell/update",
                         data={"dialog": d, "id": a.id, "content": "z", "field": "output", "tok": tok})
         assert r.status_code == 400 and "streaming" in r.json()["error"]
         assert bk.messages(d)[-2].output == "old answer"
     finally:
-        app._stream_live_discard(d, a.id)
+        del app._ANSWERS[(d, a.id)]
         app.STATE["pending_stream"] = prev
     ok = client.post("/internal/cell/update",           # once the stream is over, editable
                      data={"dialog": d, "id": a.id, "content": "z", "field": "output", "tok": tok})
@@ -3988,15 +3951,15 @@ def test_ai_edited_badge_not_set_for_content_edit_and_cleared_by_reask():
     m = _prompt_with_answer(bk, d, answer="graph A")
     client.post("/internal/cell/update",
                 data={"dialog": d, "id": m.id, "content": "q2?", "tok": tok})
-    assert not app._ai_edited(d, m.id)                    # question edits don't mark
+    assert not app._ai_edited(m)                    # question edits don't mark
     bk.update_output(d, m.id, "graph A")                  # a question edit may clear the answer
     client.post("/internal/cell/str_replace",
                 data={"dialog": d, "id": m.id, "old": "graph A", "new": "B",
                       "field": "output", "tok": tok})
-    assert app._ai_edited(d, m.id)
+    assert app._ai_edited(m)
     app._set_pending_stream(d, m.id)                      # re-ask replaces the answer
-    assert not app._ai_edited(d, m.id)
-    app._clear_pending_stream(d, m.id)
+    assert not app._ai_edited(m)
+    app.STATE["pending_stream"] = None
 
 
 def test_ai_edited_badge_cleared_by_non_streaming_reask():
@@ -4006,6 +3969,6 @@ def test_ai_edited_badge_cleared_by_non_streaming_reask():
     m = _prompt_with_answer(bk, d)
     client.post("/internal/cell/update",
                 data={"dialog": d, "id": m.id, "content": "edited", "field": "output", "tok": tok})
-    assert app._ai_edited(d, m.id)
+    assert app._ai_edited(m)
     app.cell_exec(id=m.id)                                # mock backend: no streaming path
-    assert not app._ai_edited(d, m.id)
+    assert not app._ai_edited(m)
