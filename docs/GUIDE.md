@@ -228,6 +228,7 @@ differences:
 | Rich output | the IPython display protocol, ipywidgets | `_repr_png_`, `_repr_jpeg_`, `_repr_svg_`, `_repr_html_`, plus `_repr_audio_wav_` for sound (Dandelion's own hook) |
 | Sound | `IPython.display.Audio` (rendered as HTML) | an object whose `_repr_audio_wav_` returns a base64 WAV |
 | Magics, `!shell`, top-level `await` | yes | no |
+| Run a second cell meanwhile | queued | refused with a message; run it again once the first one ends or is stopped |
 | Stop | an interrupt signal to the main thread | a `KeyboardInterrupt` raised in the cell's thread; it lands at the next Python step, so a call blocked inside C code finishes first |
 
 What this means for your code:
@@ -566,8 +567,13 @@ per dialog, in a folder per target at `~/.config/dandelion/dialogs-<target>.d/`
 (override the directory with `DANDELION_DATA`). One file per dialog means a sync
 conflict (a pCloud "conflicted copy", two Macs) can only ever touch one dialog,
 and a save rewrites only the dialogs you changed; a conflicted copy is skipped
-with a notice and left where it is. Dialogs kept local-only live in
-`dialogs-<target>.local.d/`. A notebook saved by an older version
+with a notice and left where it is. Dialogs marked **Keep local only**, and
+the list of their names, live in `dialogs-<target>.local.d/` and
+`dialogs-<target>.private` in the same place. If you choose another data folder,
+which may sync, they stay out of it, in `private-dialogs/` under
+`~/.config/dandelion` on that Mac only; ones an older version left in the folder
+are moved out the first time Dandelion opens it there, and `just backup` includes
+them either way. A notebook saved by an older version
 (`dialogs-<target>.json`) is imported the first time it is opened and kept as
 `dialogs-<target>.json.pre-split`. To go back to an older Dandelion, stop the
 app and run `dandelion store --to-single`, which writes `dialogs-<target>.json`

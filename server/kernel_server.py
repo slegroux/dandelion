@@ -14,7 +14,7 @@ Endpoints (simple JSON):
     GET  /test_route            -> "here"          (what doctor/solveit_client probe)
     GET  /health                -> {ok, dialogs}
     POST /exec     {dialog,code}                    -> {output, rich}
-    POST /exec_start {dialog,code}                  -> {run_id}          (async)
+    POST /exec_start {dialog,code}                  -> {run_id, busy}    (async)
     GET  /exec_poll?dialog=&run_id=                 -> {output,done,rich,error,interrupted}
     POST /exec_stop  {dialog,run_id}                -> {ok, done}        (KeyboardInterrupt)
     POST /complete {dialog,code,line,col}           -> {completions}
@@ -395,14 +395,14 @@ def _run_worker(run: "RunState") -> None:
             run.done = True
 
 
-def exec_start(dialog: str, code: str) -> str:
-    """Start an async run of `code` in `dialog`. Returns its run_id. Only one active
-    run per dialog: if one is still running, its run_id is returned unchanged (the
-    per-dialog lock would serialize a second worker anyway, so we don't spawn one)."""
+def exec_start(dialog: str, code: str) -> str | None:
+    """Start an async run of `code` in `dialog`. Returns its run_id, or None when a
+    run is still active there: `code` was NOT started. (Handing back the active run's
+    id would make the caller show, and save, that run's output as this code's.)"""
     with _RUNS_GUARD:
         existing = RUNS.get(dialog)
         if existing is not None and not existing.done:
-            return existing.run_id            # busy — reuse the active run
+            return None                       # busy
         run = RunState(dialog, code)
         RUNS[dialog] = run
     t = threading.Thread(target=_run_worker, args=(run,), daemon=True)
@@ -636,9 +636,29 @@ class Handler(BaseHTTPRequestHandler):
             host = raw                                 # bare host, or bare IPv6
         return host in {"127.0.0.1", "localhost", "::1"}
 
+    def _same_site(self) -> bool:
+        """False for a request a web page made. /exec runs arbitrary code, and any
+        site can POST to localhost without a CORS preflight (text/plain body), with
+        a Host header that looks local. Browsers mark such requests: Sec-Fetch-Site
+        and Origin can't be set or removed from page script. The kernel serves no
+        pages, and its real clients (the app, doctor, curl) send neither."""
+        sfs = self.headers.get("Sec-Fetch-Site")
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        from urllib.parse import urlparse
+        try:
+            return bool(origin) and urlparse(origin).netloc == self.headers.get("Host", "")
+        except ValueError:                            # malformed Origin
+            return False
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden host"})
+        if not self._same_site():
+            return self._send(403, {"error": "forbidden: cross-site request"})
         if not self._authorized():
             return self._send(403, {"error": "unauthorized — bad or missing _solveit token"})
         if self.path.rstrip("/") == "/test_route":
@@ -656,6 +676,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden host"})
+        if not self._same_site():
+            return self._send(403, {"error": "forbidden: cross-site request"})
         if not self._authorized():
             return self._send(403, {"error": "unauthorized — bad or missing _solveit token"})
         n = int(self.headers.get("Content-Length", 0))
@@ -669,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"output": out, "rich": rich})
         if path == "/exec_start":
             run_id = exec_start(payload.get("dialog", "default"), payload.get("code", ""))
-            return self._send(200, {"run_id": run_id})
+            return self._send(200, {"run_id": run_id, "busy": run_id is None})
         if path == "/exec_stop":
             r = exec_stop(payload.get("dialog", "default"), payload.get("run_id", ""))
             return self._send(200, r)

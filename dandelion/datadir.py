@@ -8,6 +8,8 @@ All user data is local to the machine and never part of the git repo:
         dialogs-<target>.d/              notebooks: one file per dialog (cells, outputs)
         dialogs-<target>.local.d/        dialogs marked "keep local only"
         dialogs-<target>.private         names of those dialogs
+                                         (with another data folder, which may sync,
+                                         both stay on this machine: see private_root)
         recall.json                      spaced-repetition schedule
         libraries.json                   registered nbdev libraries
         blog/                            the Quarto blog project
@@ -803,6 +805,25 @@ def local_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
+PRIVATE_DIR = "private-dialogs"
+
+
+def private_root() -> Path:
+    """Where dialogs marked "keep local only", and the list of their names, live: the
+    default root itself (never synced), else a folder for this data root in
+    local_dir(), since any other root may be a cloud drive."""
+    root = data_root()
+    if _is_default(root):
+        return root
+    import hashlib
+    return local_dir() / PRIVATE_DIR / hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:12]
+
+
+def _is_private_name(name: str) -> bool:
+    """dialogs-<key>.local.d, .local.json (with their backups) or .private."""
+    return bool(re.fullmatch(r"dialogs-.+\.(local\.(d|json)(\..+)?|private)", name))
+
+
 def _local_machine_id() -> str:
     """A random id kept in local_dir()/machine-id (never backed up or restored, so a
     restored Mac doesn't pose as the old one, and never synced). If it can't be
@@ -1251,8 +1272,8 @@ def _walk(base: Path, prefix: str, special: list[Path],
         rel = p.relative_to(base)
         if _SKIP_DIRS.intersection(rel.parts[:-1]):
             continue
-        if prefix == "data/" and rel.parts[0] == "backups":
-            continue                             # the store's own snapshots
+        if prefix == "data/" and rel.parts[0] in ("backups", PRIVATE_DIR):
+            continue                             # snapshots; another root's local-only dialogs
         if ".corrupt-" in p.name:
             continue                             # damaged stores set aside
         if _skipped(p.name):
@@ -1275,6 +1296,10 @@ def _members(with_secrets: bool) -> list[tuple[Path, str]]:
         papers_inside = True
     out = [(p, a) for p, a in _walk(root, "data/", special, with_secrets)
            if not (papers_inside is False and a.startswith("data/papers/"))]
+    if (private := private_root()) != root:      # local-only dialogs live outside the root
+        mine = _walk(private, "data/", special, with_secrets)
+        have = {a for _, a in mine}
+        out = [(p, a) for p, a in out if a not in have] + mine
     if not papers_inside:                        # DANDELION_PAPERS elsewhere
         out += _walk(papers, "data/papers/", special, with_secrets)
     cfg = _config_files()
@@ -1333,7 +1358,8 @@ def _target_for(name: str) -> Path | None:
         if len(pp.parts) < 3:
             return None                          # would replace the papers dir
         return _cache_dir().joinpath(*pp.parts[2:])
-    return data_root().joinpath(*pp.parts[1:])
+    base = private_root() if _is_private_name(pp.parts[1]) else data_root()
+    return base.joinpath(*pp.parts[1:])
 
 
 def ensure_stopped() -> None:
