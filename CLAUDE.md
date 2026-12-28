@@ -100,6 +100,11 @@ path through `data_root()`; don't add a second path rule.
 - **Portable, not synced:** `just backup [dir]` / `dandelion backup` packs it all into
   one 0600 `.tar.gz` (API keys only with `--with-secrets`); `just restore <file>`
   unpacks on a new install and re-keys paper caches (their keys embed absolute paths).
+- Dialogs marked "keep local only" (and any list of their names) go in
+  `datadir.private_root()`, never in a chosen data folder, which may sync. A name in the
+  local-only store is local-only even if the `.private` list is lost.
+- A run or an AI answer saves through `backend.store_result()`, which finds the cell in
+  the current backend and drops the result if the cell's text changed meanwhile.
 - `data/` is the old in-repo location: fully gitignored. `dandelion serve` moves
   anything there into the root once, never overwriting, and ignores a stale
   `DANDELION_DATA` that still points into the repo.

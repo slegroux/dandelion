@@ -608,8 +608,8 @@ def _prune_dir(key: str, local: bool, part: dict[str, list], elsewhere: set[str]
 
 def _hide_old_copies(key: str, name: str) -> None:
     """`name` just became local-only: older copies of the store in the data folder still
-    hold it. Drop the ones of the order of the dialogs, and move the ones with other
-    dialogs' text (a single-file store set aside or its snapshots) to private_root()."""
+    hold it, perhaps under an earlier name. Drop the ones of the order of the dialogs, and
+    move the others (a single-file store set aside, snapshots) out, onto this machine."""
     new, root = _datadir.private_root(), _data_dir()
     if new == root:
         return
@@ -617,14 +617,21 @@ def _hide_old_copies(key: str, name: str) -> None:
     for f in [index.with_suffix(".json.bak"), *_snapshots(index)]:
         if name in ((_parse_store(f) or {}).get("order") or []):
             f.unlink(missing_ok=True)
-    stem = _store_path(key).stem
-    old = [*root.glob(f"{glob.escape(stem)}.json.*"), *root.glob(f"{glob.escape(stem)}.d.pre-join*"),
-           *_snapshots(_store_path(key))]
-    for f in old:
-        has = _dialog_file(f, name).exists() if f.is_dir() else name in (_parse_store(f) or {})
-        if has:
+    stem, mine = _store_path(key).stem, _parse_dialog(_dialog_file(_dir_path(key, True), name))
+    ids = {m.get("id") for m in (mine or {}).get("msgs", [])}
+
+    def has(dialog: str, msgs) -> bool:          # its cells keep their ids across a rename
+        return dialog == name or any(isinstance(m, dict) and m.get("id") in ids for m in msgs or [])
+
+    for f in [*root.glob(f"{glob.escape(stem)}.json.*"), *root.glob(f"{glob.escape(stem)}.d.pre-join*"),
+              *_snapshots(_store_path(key))]:
+        if any(has(n, v) for n, v in (_read_dir(f) if f.is_dir() else _parse_store(f) or {}).items()):
             _move_out(f, _free_name(new / f.relative_to(root).parent
                                     / f"{stem}.local{f.name[len(stem):]}"))
+    sd, keep = _snapshot_dir(index), _snapshot_dir(_dir_path(key, True) / _INDEX)
+    for f in sd.glob(f"{glob.escape(stem)}.d__*.json") if sd.is_dir() else ():
+        if (v := _parse_dialog(f)) and has(v["name"], v["msgs"]):
+            _move_out(f, _free_name(keep / f"{stem}.local{f.name[len(stem):]}"))
 
 
 def _free_name(p: Path) -> Path:

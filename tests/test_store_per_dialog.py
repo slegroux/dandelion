@@ -676,3 +676,17 @@ def test_a_moved_data_folder_says_where_its_local_only_dialogs_are(tmp_path, mon
     was.rename(datadir.private_root())                          # what the notice says to do
     assert "diary" in client._load_dialogs(KEY)
     client.STORE_NOTICES.clear()
+
+
+def test_snapshots_under_an_earlier_name_leave_with_the_dialog(tmp_path):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("draft", "PRIVATE-TEXT", "note")
+    b.add("pub", "x", "note")
+    b.delete_dialog("pub")                                      # another dialog's snapshot stays
+    b.rename("draft", "diary")
+    assert "PRIVATE" in _texts_under(tmp_path / "backups")
+    b.set_private("diary", True)
+    assert "PRIVATE" not in _texts_under(tmp_path)
+    assert list((tmp_path / "backups").glob("*d__pub*"))
+    kept = client._snapshot_dir(client._dir_path(KEY, True) / "x.json")
+    assert "PRIVATE" in "".join(f.read_text() for f in kept.iterdir())

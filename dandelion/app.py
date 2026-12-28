@@ -3447,6 +3447,8 @@ def send(content: str, msg_type: str = "prompt", model: str = None,
             # Defer the AI call: the page renders an SSE-wired answer that streams
             # tokens in (the browser opens /stream), instead of blocking here.
             _set_pending_stream(cur("dialog"), m.id)
+        elif msg_type == "code" and _exec_streams(backend):
+            _start_streamed_exec(backend, cur("dialog"), m.id)
         elif msg_type in ("code", "prompt"):
             backend.exec(cur("dialog"), m.id)
     # The composer posts via htmx → swap just #stream (no full-page reload, so the

@@ -314,3 +314,12 @@ def test_an_older_kernel_that_answers_with_the_active_runs_id_counts_as_busy(bac
     assert "still running" in app.to_xml(app.cell_exec(b.id))
     _drain(app.exec_stream("runs", a.id, run))
     assert a.output == "from A" and b.output == "" and app._pending_run_id("runs", b.id) is None
+
+
+def test_code_sent_from_the_composer_while_a_cell_runs_is_kept_as_a_cell(backend):
+    app.send("import time\ntime.sleep(.3)\nprint('from A')", "code")
+    html = app.to_xml(app.send("print('from B')", "code"))
+    a, b = backend.messages("runs")
+    assert "still running" in html and b.content == "print('from B')" and b.output == ""
+    _drain(app.exec_stream("runs", a.id, app._pending_run_id("runs", a.id)))
+    assert a.output == "from A" and b.output == ""

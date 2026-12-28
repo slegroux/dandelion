@@ -42,6 +42,9 @@ function _submitComposer(){
   if(composerCM) composerCM.save();                 // flush editor -> textarea
   var ta = document.getElementById('composerInput');
   if(!ta || !ta.value.trim()) return;
+  // htmx queues a second post and reads the form only when it goes out, by then
+  // emptied below: keep the text in the box until the first one is answered.
+  if(document.getElementById('composerForm').classList.contains('htmx-request')) return;
   var isPrompt = (document.getElementById('msgType').value === 'prompt');
   if(askHistory){ if(isPrompt) askHistory.push(ta.value); else askHistory.reset(); }
   // requestSubmit() fires the submit event so htmx posts and swaps just #stream
