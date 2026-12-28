@@ -43,6 +43,7 @@ import threading
 import warnings
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from dandelion import claude_cli   # CLI (subscription) Claude + shared notebook preamble
 from dandelion import codex_cli    # installed Codex CLI path (current local auth/config)
@@ -636,9 +637,28 @@ class Handler(BaseHTTPRequestHandler):
             host = raw                                 # bare host, or bare IPv6
         return host in {"127.0.0.1", "localhost", "::1"}
 
+    def _same_site(self) -> bool:
+        """False for a request a web page on another site made the browser send. The
+        Host check can't catch those (the page really does address localhost), and a
+        text/plain POST needs no CORS preflight, so without this any page you visit
+        could reach /exec. Same rule as the web UI's _LocalGuard: non-browser clients
+        (the UI's own backend, scripts) send neither header and pass."""
+        sfs = self.headers.get("Sec-Fetch-Site")
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            return urlsplit(origin).netloc == self.headers.get("Host", "")
+        except ValueError:                            # malformed Origin: refuse
+            return False
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden host"})
+        if not self._same_site():
+            return self._send(403, {"error": "forbidden: cross-site request"})
         if not self._authorized():
             return self._send(403, {"error": "unauthorized — bad or missing _solveit token"})
         if self.path.rstrip("/") == "/test_route":
@@ -656,6 +676,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden host"})
+        if not self._same_site():
+            return self._send(403, {"error": "forbidden: cross-site request"})
         if not self._authorized():
             return self._send(403, {"error": "unauthorized — bad or missing _solveit token"})
         n = int(self.headers.get("Content-Length", 0))
