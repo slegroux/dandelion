@@ -76,6 +76,7 @@ models:
 #                        proprietary SolveIt image)
 targets:
   local:
+    label: Local SolveIt     # what the switcher shows; the name when left out
     url: http://localhost:5001
     token: dummy            # localhost accepts the dummy token
     backend: solveit
@@ -84,12 +85,14 @@ targets:
   # A ready-to-run local target backed by the bundled kernel server.
   # Start it with:  python -m server.kernel_server --port 5055
   kernel:
+    label: This computer
     url: http://localhost:5055
     token: dummy
     backend: kernel
     ssh: null
 
   h100:
+    label: H100
     # The client connects here. `dandelion up h100` forwards the remote
     # SolveIt port to this local port, so the URL stays localhost.
     url: http://localhost:5101

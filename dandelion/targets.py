@@ -75,6 +75,11 @@ def list_targets(path: str | os.PathLike | None = None) -> list[str]:
     return list(load_config(path).get("targets", {}).keys())
 
 
+def target_label(name: str, path: str | os.PathLike | None = None) -> str:
+    """What the switcher calls a target: its `label`, or its name."""
+    return str((load_config(path).get("targets", {}).get(name) or {}).get("label") or name)
+
+
 def list_models(path: str | os.PathLike | None = None) -> list[dict]:
     """Return [{'id','label'}, ...] of selectable AI models for prompts."""
     cfg = load_config(path)

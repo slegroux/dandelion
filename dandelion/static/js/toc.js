@@ -67,7 +67,9 @@ window.toggleCol = function(cls, key){
   // it starts with both panels closed too; a tablet starts without the contents list.
   function mq(q){ try { return window.matchMedia(q).matches; } catch(e){ return false; } }
   var phone = mq('(max-width: 700px)') || mq('(hover: none) and (max-height: 500px)');
-  restore('dandelion_toc', 'toc-open', !phone && !mq('(max-width: 1000px)'));  // TOC default open
+  var heads = document.querySelector('.note-view h1,.note-view h2,.note-view h3');
+  // TOC default open where there is room and something to list
+  restore('dandelion_toc', 'toc-open', !!heads && !phone && !mq('(max-width: 1000px)'));
   restore('dandelion_noside', 'no-side', phone);       // dialogs: shown on desktop, hidden on phone
   restore('dandelion_nopaper', 'no-paper', false);     // paper viewer default shown
   restore('dandelion_paperhidden', 'paper-collapsed', false);  // paper text default shown

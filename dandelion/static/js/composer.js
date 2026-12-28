@@ -125,6 +125,15 @@ window.__askComposer = function(text){
   if(window.__growComposer) window.__growComposer();
   ta.scrollIntoView({block: 'center'});
 };
+// An example from the empty page: puts it in the box, ready to read, change and send.
+window.__fillComposer = function(mode, text){
+  setMode(mode);
+  var ta = document.getElementById('composerInput');
+  if(composerCM){ composerCM.setValue(text); composerCM.focus(); return; }
+  if(!ta) return;
+  ta.value = text; ta.focus();
+  if(window.__growComposer) window.__growComposer();
+};
 (function(){
   var ta = document.getElementById('composerInput');
   if(!ta) return;
