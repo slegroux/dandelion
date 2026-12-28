@@ -12,14 +12,23 @@ from pathlib import Path
 
 import pytest
 
-np = pytest.importorskip("numpy")   # lives only in the `kernel` extra — skip, don't
-                                    # error at collection, on a base install
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dandelion.audio import play
 from server import kernel_server
+
+
+@pytest.fixture
+def np():
+    """numpy lives only in the `kernel` extra: on a base install skip the tests that
+    use it, not the whole file."""
+    return pytest.importorskip("numpy")
+
+
+@pytest.fixture
+def play(np):
+    from dandelion.audio import play      # imports numpy itself
+    return play
 
 
 def _decode_wav(carrier):
@@ -28,7 +37,7 @@ def _decode_wav(carrier):
     return b64, raw
 
 
-def test_play_roundtrip():
+def test_play_roundtrip(np, play):
     carrier = play(np.zeros(1000, dtype=np.float32), 16000)
     _b64, raw = _decode_wav(carrier)
     assert raw.startswith(b"RIFF")
@@ -40,7 +49,7 @@ def test_play_roundtrip():
         assert w.getsampwidth() == 2
 
 
-def test_play_accepts_int16():
+def test_play_accepts_int16(np, play):
     data = np.array([-32768, 0, 32767, 1000], dtype=np.int16)
     carrier = play(data, 8000)
     _b64, raw = _decode_wav(carrier)
@@ -52,7 +61,7 @@ def test_play_accepts_int16():
     assert frames.tolist() == data.tolist()
 
 
-def test_play_stereo():
+def test_play_stereo(np, play):
     # channels-first (2, N): left ramps up, right is silent.
     left = np.linspace(-1.0, 1.0, 500, dtype=np.float32)
     right = np.zeros(500, dtype=np.float32)
@@ -68,7 +77,7 @@ def test_play_stereo():
     assert np.all(frames[:, 1] == 0)
 
 
-def test_play_stereo_samples_first_autodetected():
+def test_play_stereo_samples_first_autodetected(np, play):
     # (N, 2) samples-first is auto-transposed to 2 channels.
     stereo = np.zeros((500, 2), dtype=np.float32)
     carrier = play(stereo, 22050)
@@ -146,8 +155,10 @@ def _install_fake_sdk(monkeypatch, modname, ctor, kind, captured):
     class _Create:
         def create(self, **kw):
             captured.update(kw)
-            if kind == "anthropic":                    # .content[0].text
-                return _types.SimpleNamespace(content=[_types.SimpleNamespace(text="ok")])
+            if kind == "anthropic":                    # a thinking block may come first
+                return _types.SimpleNamespace(stop_reason="end_turn", content=[
+                    _types.SimpleNamespace(type="thinking", thinking=""),
+                    _types.SimpleNamespace(type="text", text="ok")])
             return _types.SimpleNamespace(              # .choices[0].message.content
                 choices=[_types.SimpleNamespace(message=_types.SimpleNamespace(content="ok"))])
 
@@ -193,11 +204,47 @@ def test_run_prompt_routes_to_openai(monkeypatch):
 def test_run_prompt_routes_to_zhipu(monkeypatch):
     monkeypatch.setenv("ZHIPU_API_KEY", "sk-z")
     cap = {}
-    _install_fake_sdk(monkeypatch, "zhipuai", "ZhipuAI", "zhipu", cap)
+    _install_fake_sdk(monkeypatch, "zai", "ZhipuAiClient", "zhipu", cap)
     out = kernel_server.run_prompt("d", "hello", "glm", context="ctx")
     assert out == "ok"
     assert cap["api_key"] == "sk-z"
     assert cap["model"] == kernel_server.MODEL_NAMES["glm"]
+
+
+def test_claude_answer_without_text_says_why(monkeypatch):
+    fake = _types.ModuleType("anthropic")
+    reply = _types.SimpleNamespace(stop_reason="max_tokens", content=[
+        _types.SimpleNamespace(type="thinking", thinking="")])
+    fake.Anthropic = lambda api_key=None: _types.SimpleNamespace(
+        messages=_types.SimpleNamespace(create=lambda **kw: reply))
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    assert "max_tokens" in kernel_server._call_claude("sk-a", "hello")
+
+
+def test_zhipu_real_sdk_request(monkeypatch):
+    """The installed GLM SDK, against a local transport: endpoint, auth and answer."""
+    import json
+    httpx = pytest.importorskip("httpx")
+    zai = pytest.importorskip("zai")
+    seen = {}
+
+    def handler(request):
+        seen.update(url=str(request.url), auth=request.headers["authorization"],
+                    body=json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "1", "created": 1, "model": "glm-4", "choices": [
+                {"index": 0, "finish_reason": "stop",
+                 "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+    real = zai.ZhipuAiClient
+    monkeypatch.setattr(zai, "ZhipuAiClient", lambda api_key: real(
+        api_key=api_key, http_client=httpx.Client(transport=httpx.MockTransport(handler))))
+    assert kernel_server._call_zhipu("id.secret", "hello") == "ok"
+    assert seen["url"] == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    assert seen["auth"].startswith("Bearer ")
+    assert [m["role"] for m in seen["body"]["messages"]] == ["system", "user"]
+    assert seen["body"]["messages"][-1]["content"] == "hello"
 
 
 def test_run_prompt_reports_missing_sdk(monkeypatch):

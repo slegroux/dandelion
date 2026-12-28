@@ -545,7 +545,11 @@ def _call_claude(key: str, content: str, context: str = "", mode: str | None = N
     sysmsg = _system(context, mode)
     if sysmsg:
         kw["system"] = sysmsg
-    return client.messages.create(**kw).content[0].text
+    r = client.messages.create(**kw)
+    # Not content[0]: models that think (ANTHROPIC_MODEL can pick one) put a thinking
+    # block first.
+    text = "".join(b.text for b in r.content if b.type == "text")
+    return text or f"[no answer: the model stopped with {r.stop_reason!r}]"
 
 
 def _call_openai(key: str, content: str, context: str = "", mode: str | None = None) -> str:
@@ -564,8 +568,8 @@ def _call_openai(key: str, content: str, context: str = "", mode: str | None = N
 
 
 def _call_zhipu(key: str, content: str, context: str = "", mode: str | None = None) -> str:
-    from zhipuai import ZhipuAI
-    client = ZhipuAI(api_key=key)
+    from zai import ZhipuAiClient          # the open.bigmodel.cn endpoint, as before
+    client = ZhipuAiClient(api_key=key)
     msgs = [{"role": "user", "content": content}]
     sysmsg = _system(context, mode)
     if sysmsg:
@@ -575,7 +579,7 @@ def _call_zhipu(key: str, content: str, context: str = "", mode: str | None = No
 
 
 CALLERS = {"claude": _call_claude, "codex": _call_openai, "glm": _call_zhipu}
-SDK_MODULE = {"claude": "anthropic", "codex": "openai", "glm": "zhipuai"}
+SDK_MODULE = {"claude": "anthropic", "codex": "openai", "glm": "zai"}
 
 
 def run_prompt(dialog: str, content: str, model: str, context: str = "",
@@ -608,8 +612,8 @@ def run_prompt(dialog: str, content: str, model: str, context: str = "",
         try:                                  # is the SDK actually installed?
             importlib.import_module(sdk)
         except ImportError:
-            return (f"[{label}] {sdk} SDK not installed — start the server with "
-                    f"`uv run --extra llm ...` to enable live {label} calls.")
+            return (f"[{label}] {sdk} SDK not installed — run `uv sync` and restart the "
+                    f"kernel server to enable live {label} calls.")
         try:                                  # real provider call
             return caller(api_key, content, context, mode)
         except Exception as e:  # noqa: BLE001 — surface provider/runtime errors in the UI
