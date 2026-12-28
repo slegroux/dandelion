@@ -437,6 +437,7 @@ def _consume_cells_dirty() -> bool:
 def _set_pending_stream(dialog: str, mid: str) -> None:
     with _STATE_LOCK:
         STATE["pending_stream"] = (dialog, mid)
+        _AI_EDITED.pop(mid, None)               # a fresh answer replaces the edit
 
 
 class _Answer:
@@ -466,6 +467,17 @@ def _answer_pending(dialog: str, mid: str) -> bool:
     """Asked and not finished: about to be streamed, or being generated."""
     with _STATE_LOCK:
         return STATE.get("pending_stream") == (dialog, mid) or (dialog, mid) in _ANSWERS
+
+
+# Answers the AI rewrote in place through the cell tools (`field="output"`): cell id ->
+# the text it wrote. Shown with an "edited by AI" badge while that is still the answer, so
+# a re-ask, a new cell type or the user's own edit ends it, and a rename doesn't. Held in
+# memory only: it marks a recent silent change, not a permanent provenance record.
+_AI_EDITED: dict[str, str] = {}
+
+
+def _ai_edited(m) -> bool:
+    return bool(m.output) and _AI_EDITED.get(m.id) == m.output
 
 
 def _set_pending_run(dialog: str, mid: str, run_id: str) -> None:
@@ -1147,8 +1159,11 @@ def _answer_view(m):
         bubble = Div(inner, cls="bubble md clickedit", **edit)
     else:
         bubble = Div(inner, cls="bubble md")
-    return Div(Div(Span(who, cls="tag"), cls="who"), bubble,
-               cls="answer", id=f"answer-{m.id}")
+    badge = (Span("edited by AI", cls="tag ai-edited",
+                  title="the AI rewrote this answer at your request; edit or re-ask to clear")
+             if _ai_edited(m) else "")
+    return Div(Div(Span(who, cls="tag"), badge, cls="who"), bubble,
+               cls="answer", id=f"answer-{m.id}", **{"data-rev": _text_rev(m.output)})
 
 
 def _answer_edit(m):
@@ -1166,7 +1181,7 @@ def _answer_edit(m):
                     hx_target=f"#answer-{mid}", hx_swap="outerHTML")
     js = _focus_js(f"ans-{mid}")
     return Div(Div(Span("Edit answer", cls="tag"), save, cancel, cls="who"),
-               ta, Script(js), cls="answer", id=f"answer-{mid}")
+               ta, Script(js), cls="answer", id=f"answer-{mid}", **{"data-rev": _text_rev(m.output)})
 
 
 def _rendered_content(m):
@@ -1223,8 +1238,12 @@ def MsgRow(m, num=None):
 
 def _rev(m) -> str:
     """Changes with the cell's source: an open editor is only put back over the same text."""
+    return _text_rev(m.content)
+
+
+def _text_rev(text: str | None) -> str:
     import zlib
-    return f"{zlib.crc32((m.content or '').encode('utf-8', 'surrogatepass')):x}"
+    return f"{zlib.crc32((text or '').encode('utf-8', 'surrogatepass')):x}"
 
 
 def _fade_buttons(m):
@@ -3980,34 +3999,68 @@ def internal_cells(dialog: str, tok: str = "", request=None):
     return _json({"ok": True, "cells": cells})
 
 
+def _output_edit_refusal(backend, dialog: str, m, field: str):
+    """For `field="output"` (a prompt cell's AI answer) return a 400 JSON refusal
+    when that edit isn't allowed, else None. Answers are edited only on prompt cells,
+    only on backends with `update_output`, and never while still streaming (the
+    stream would overwrite the edit on completion). Other fields pass through."""
+    if field not in ("content", "output"):
+        return _json({"ok": False, "error": f"bad field {field!r} (use content or output)"}, 400)
+    if field != "output":
+        return None
+    if m.msg_type != "prompt":
+        return _json({"ok": False, "error": f"cell {m.id} is a {m.msg_type} cell; "
+                      "only a prompt cell has an AI answer to edit"}, 400)
+    if not hasattr(backend, "update_output"):
+        return _json({"ok": False, "error": "this backend can't edit AI answers"}, 400)
+    if _answer_pending(dialog, m.id):
+        return _json({"ok": False, "error": f"cell {m.id}'s answer is still streaming; "
+                      "try again once it finishes"}, 400)
+    return None
+
+
 @rt("/internal/cell/update", methods=["post"])
-def internal_cell_update(dialog: str, id: str, content: str = "", tok: str = "", request=None):
+def internal_cell_update(dialog: str, id: str, content: str = "", field: str = "content",
+                         tok: str = "", request=None):
     if (deny := _mcp_guard(request, tok)) is not None:
         return deny
     backend = STATE["backend"]
-    if not hasattr(backend, "update") or _msg_by_id(backend, dialog, id) is None:
+    m = _msg_by_id(backend, dialog, id)
+    if not hasattr(backend, "update") or m is None:
         return _json({"ok": False, "error": f"no cell {id}"}, 404)
-    backend.update(dialog, id, content)
+    if (deny := _output_edit_refusal(backend, dialog, m, field)) is not None:
+        return deny
+    if field == "output":
+        backend.update_output(dialog, id, content)
+        _AI_EDITED[id] = m.output or ""
+    else:
+        backend.update(dialog, id, content)
     _mark_cells_dirty()
     return _json({"ok": True, "message": f"updated cell {id}"})
 
 
 @rt("/internal/cell/str_replace", methods=["post"])
 def internal_cell_str_replace(dialog: str, id: str, old: str = "", new: str = "",
-                              tok: str = "", request=None):
+                              field: str = "content", tok: str = "", request=None):
     if (deny := _mcp_guard(request, tok)) is not None:
         return deny
     backend = STATE["backend"]
     m = _msg_by_id(backend, dialog, id)
     if m is None or not hasattr(backend, "update"):
         return _json({"ok": False, "error": f"no cell {id}"}, 404)
-    src = m.content or ""
+    if (deny := _output_edit_refusal(backend, dialog, m, field)) is not None:
+        return deny
+    src = (m.output if field == "output" else m.content) or ""
     n = src.count(old)
     if n == 0:
         return _json({"ok": False, "error": "old_str not found"}, 400)
     if n > 1:
         return _json({"ok": False, "error": f"old_str matches {n}× (must be unique)"}, 400)
-    backend.update(dialog, id, src.replace(old, new))
+    if field == "output":
+        backend.update_output(dialog, id, src.replace(old, new))
+        _AI_EDITED[id] = m.output or ""
+    else:
+        backend.update(dialog, id, src.replace(old, new))
     _mark_cells_dirty()
     return _json({"ok": True, "message": f"edited cell {id}"})
 
@@ -4094,6 +4147,7 @@ def cell_answer_save(id: str, output: str = ""):
         return Stream()
     if hasattr(bk, "update_output"):
         bk.update_output(d, id, output)
+        _AI_EDITED.pop(id, None)        # now the user's own text
     return _answer_view(m)
 
 

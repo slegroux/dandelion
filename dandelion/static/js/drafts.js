@@ -95,7 +95,12 @@
     if(!row){ if(k.dirty) orphan(k.ta.value); return; }
     if(k.answer){                                     // an edited AI answer
       var now = document.getElementById('answer-' + k.id);
-      if(now) now.replaceWith(k.answer); else if(k.dirty) orphan(k.ta.value);
+      if(!now){ if(k.dirty) orphan(k.ta.value); return; }
+      if(now.getAttribute('data-rev') !== k.answer.getAttribute('data-rev')){
+        if(!k.dirty) return;                          // rewritten meanwhile (by the AI): show it
+        window.__toast('This answer changed while you were editing it. Save keeps your text, Cancel shows the new one.');
+      }
+      now.replaceWith(k.answer);
     } else {
       if(!k.dirty && row.getAttribute('data-rev') !== k.rev) return;   // changed meanwhile: show it
       var view = row.querySelector('.clickedit:not(.bubble)'), head = row.querySelector('.who');
