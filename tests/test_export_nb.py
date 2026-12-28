@@ -74,10 +74,11 @@ def test_to_markdown_default_is_inline_and_hook_is_used():
     m = _msgs()
     text = to_markdown(m)
     assert f"![output](data:image/png;base64,{PNG})" in text
-    assert f"![output](data:image/svg+xml;base64,{SVG})" in text
+    svg = base64.b64encode(SVG.replace("'", '"').encode()).decode()      # base64, as it says
+    assert f"![output](data:image/svg+xml;base64,{svg})" in text
     assert text == "# Title\n\n```python\nplot()\n```\n\n```\nhi\n```\n\n" + "\n\n".join(
         f"![output](data:{t};base64,{d})" for t, d in
-        [("image/png", PNG), ("image/jpeg", JPG), ("image/svg+xml", SVG)]) + "\n"
+        [("image/png", PNG), ("image/jpeg", JPG), ("image/svg+xml", svg)]) + "\n\n<b>x</b>\n"
     assert "X1" in to_markdown(m, lambda n, k, item: "X1")
 
 

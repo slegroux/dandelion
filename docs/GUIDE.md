@@ -292,6 +292,13 @@ keys for the direct SDK providers — Anthropic (Claude) and Zhipu (GLM). Keys a
 `~/.config/dandelion/secrets.json` (chmod 600, gitignored); an environment
 variable of the same name always overrides the file.
 
+The Claude models come in two groups:
+
+| In the picker | Runs on | Version |
+|---|---|---|
+| **Claude · Fable / Sonnet / Opus** | your Claude subscription, through Claude Code | the newest one your `claude` command knows; `claude update` brings newer ones (Fable 5.2, Sonnet 5.6 and Opus 5.6 need 2.1.354 or later) |
+| **Claude API · Sonnet 5.6 / Opus 5.6 / Fable 5.2** | an `ANTHROPIC_API_KEY`, billed per token | the one named; change it in `server/kernel_server.py` (`MODEL_NAMES`) |
+
 ### Which models see images
 
 Plots and other image outputs reach the AI on the **Claude CLI** models only: up
@@ -400,9 +407,9 @@ The notebook has a **command mode** and an **edit mode**, like Jupyter:
 | Key | Action |
 |-----|--------|
 | `Enter` | enter edit mode on the selected cell |
-| `Esc` | leave edit mode back to command mode (no edits lost) |
+| `Esc` | leave edit mode back to command mode (no edits lost); a note or an AI answer is saved |
 | `↑` / `↓` or `k` / `j` | select the previous / next cell |
-| `a` / `b` | insert a **note** cell above / below (use the ＋ menu for code / Ask AI) |
+| `a` / `b` | insert a cell of the same type above / below (the ＋ menu offers the others) |
 | `y` / `m` / `i` | convert the cell to **code** / **note** (markdown) / **Ask AI** |
 | `dd` | delete the selected cell |
 | `z` | undo the last delete |
@@ -414,6 +421,12 @@ hover toolbar also has a **⇆ menu** to change its type and a **＋ menu** to
 insert **Code / Note / Ask AI** above or below — so the shortcuts are
 discoverable. Converting a cell keeps its source text (a prompt's question
 becomes the new source) and clears any stale output.
+
+Text you are typing stays put when another cell finishes, an answer arrives or you
+pin, mute or run something else. If you leave the page with an unsaved cell, the
+browser asks first. An unsent message in the box at the bottom is there again when
+you come back to that dialog in the same tab. You can keep several dialogs open in
+several tabs: each tab acts on the dialog it shows.
 
 #### Code completion
 

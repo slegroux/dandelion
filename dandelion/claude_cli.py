@@ -346,6 +346,16 @@ def _image_turn(text: str, images: list[dict]) -> str:
     return json.dumps({"type": "user", "message": {"role": "user", "content": blocks}})
 
 
+def _question_kept(st: dict, context: str) -> bool:
+    """Whether the last question asked in session `st` still follows the context sent with
+    it. If its cell was deleted, muted, edited or is being asked again, the session holds
+    an exchange the notebook no longer has, and can't be resumed."""
+    if st.get("asked") is None:
+        return True
+    m = re.match(r"\s*<prompt[^>]*>\n", rest := context[len(st.get("sent", "")):])
+    return m is not None and rest.startswith(st["asked"] + "\n", m.end())
+
+
 def _build_cmd(dialog: str, content: str, context: str, stream: bool,
                model: str | None = None, mode: str | None = None,
                images: list[dict] | None = None, notes: list[str] | None = None):
@@ -367,7 +377,8 @@ def _build_cmd(dialog: str, content: str, context: str, stream: bool,
     # Resume only while the context is still a prefix AND the mode is unchanged —
     # the mode directive lives in the session's system prompt, which a resume can't
     # rewrite, so switching mode must start a fresh session to actually take effect.
-    resume = bool(st) and context.startswith(st["sent"]) and st.get("mode") == mode \
+    resume = bool(st) and context.startswith(st["sent"]) and _question_kept(st, context) \
+        and st.get("mode") == mode \
         and st.get("model") == model_flag and st.get("effort") == effort_flag
     images = images or []
     sent_imgs = list(st.get("sent_images") or []) if st else []
@@ -467,6 +478,17 @@ def cost_for(dialog: str) -> dict | None:
     return CLI_COST.get(dialog)
 
 
+def rename(old: str, new: str) -> None:
+    """Carry a dialog's session and cost across a rename, so that a new dialog given the
+    old name doesn't resume them."""
+    if not new or new == old:
+        return
+    for d in (CLI_SESSIONS, CLI_COST):
+        d.pop(new, None)
+        if old in d:
+            d[new] = d.pop(old)
+
+
 def drop(dialog: str) -> None:
     """Evict a dialog's in-memory CLI session and running cost totals.
 
@@ -481,6 +503,14 @@ def call(dialog: str, content: str, context: str = "", model: str | None = None,
          mode: str | None = None, images: list[dict] | None = None,
          image_notes: list[str] | None = None) -> str:
     """Non-streaming: one `claude -p` call, full text back. Used by the kernel server."""
+    before = CLI_SESSIONS.get(dialog)
+    out = _call(dialog, content, context, model, mode, images, image_notes)
+    if before is not None and CLI_SESSIONS.get(dialog) is before:
+        CLI_SESSIONS.pop(dialog, None)      # failed turn: the next one starts fresh
+    return out
+
+
+def _call(dialog, content, context, model, mode, images, image_notes) -> str:
     cmd, sid = _build_cmd(dialog, content, context, stream=False, model=model, mode=mode,
                           images=images, notes=image_notes)
     if cmd is None:
@@ -505,7 +535,7 @@ def call(dialog: str, content: str, context: str = "", model: str | None = None,
     CLI_SESSIONS[dialog] = {
         "id": data.get("session_id") or sid, "sent": context, "mode": mode,
         "model": model_flag, "effort": effort_flag, "sent_images": _image_keys(images),
-        "sent_notes": list(image_notes or [])}
+        "sent_notes": list(image_notes or []), "asked": content}
     _accrue(dialog, data)
     return data.get("result", "")
 
@@ -522,15 +552,27 @@ def _last_result(stdout: str) -> dict:
     raise ValueError("no result event")
 
 
+def _errors(p) -> str:
+    """The end of what the CLI wrote on stderr: why it gave no answer."""
+    try:
+        p.errors.seek(0)
+        return p.errors.read().decode("utf-8", "replace").strip()[-400:]
+    except (AttributeError, OSError, ValueError):
+        return ""
+
+
 def _popen(cmd, cwd, env, stdin=None):
     """Streaming subprocess.Popen (one place for tests to patch). bufsize=1 makes
     the pipe line-buffered so each stream-json line is readable the moment Claude
     flushes it — paired with readline() below, tokens arrive without read-ahead lag.
     An image turn's `stdin` message is written and the pipe closed, so the CLI starts."""
     import subprocess
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    import tempfile
+    err = tempfile.TemporaryFile()          # not a pipe: nobody reads it while this runs
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
                          stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                          text=True, bufsize=1, cwd=cwd, env=env)
+    p.errors = err
     if stdin is not None:
         try:
             p.stdin.write(stdin + "\n")
@@ -546,8 +588,9 @@ def _popen(cmd, cwd, env, stdin=None):
 
 def stream(dialog: str, content: str, context: str = "", model: str | None = None,
            mode: str | None = None, images: list[dict] | None = None,
-           image_notes: list[str] | None = None):
+           image_notes: list[str] | None = None, asked: str | None = None):
     """Streaming: yield text deltas as Claude generates them (for the app's SSE route).
+    `asked` is the question as its cell has it, when `content` differs (injected values).
 
     Parses `claude -p --output-format stream-json` events, yielding each
     `content_block_delta` text fragment. Records the session id from the terminal
@@ -577,6 +620,9 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
             kind = ev.get("type")
             if kind == "stream_event":
                 d = ev.get("event") or {}
+                if d.get("type") == "content_block_start" and got_any \
+                        and (d.get("content_block") or {}).get("type") == "text":
+                    yield "\n\n"             # text again after a tool call: a new paragraph
                 if d.get("type") == "content_block_delta":
                     txt = (d.get("delta") or {}).get("text")
                     if txt:
@@ -592,7 +638,8 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
         except Exception:  # noqa: BLE001 — reaping is best-effort
             pass
         if final_result is None and not got_any:
-            yield f"[Claude (Max plan): no answer (exit {getattr(p, 'returncode', '?')})]"
+            why = _errors(p) or f"no answer (exit {getattr(p, 'returncode', '?')})"
+            yield f"[Claude (Max plan): {why}]"
         if final_result is not None and not final_result.get("is_error"):
             # Advance the session: remember its id, the full context it now knows, and the
             # mode it was started with (a mode change forces a fresh session — see _build_cmd).
@@ -600,7 +647,8 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
             CLI_SESSIONS[dialog] = {
                 "id": final_sid, "sent": context, "mode": mode, "model": model_flag,
                 "effort": effort_flag, "sent_images": _image_keys(images),
-                "sent_notes": list(image_notes or [])}
+                "sent_notes": list(image_notes or []),
+                "asked": content if asked is None else asked}
             _accrue(dialog, final_result)            # running token/cost tally
         else:                                        # failed turn: the next one starts fresh
             CLI_SESSIONS.pop(dialog, None)

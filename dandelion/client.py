@@ -9,6 +9,7 @@ Why a wrapper:
 from __future__ import annotations
 
 import contextlib
+import copy
 import glob
 import hashlib
 import itertools
@@ -209,6 +210,35 @@ _PRIVATE_SEEN: dict[str, set[str]] = {}
 _PRIVATE_UNWRITTEN: dict[str, set[str]] = {}
 
 
+# A name the one-per-line list can't hold as it is (it starts with "#", so it would read
+# back as a comment, or has a line break) is written as json:"...".
+_PRIVATE_ESC = "json:"
+
+
+def _private_line(name: str) -> str:
+    try:
+        name.encode()
+        plain = bool(name) and name == name.strip() and name.splitlines() == [name] \
+            and not name.startswith(("#", _PRIVATE_ESC))
+    except UnicodeEncodeError:
+        plain = False
+    return name if plain else _PRIVATE_ESC + json.dumps(name)
+
+
+def _parse_private(text: str) -> set[str]:
+    names = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(_PRIVATE_ESC):
+            with contextlib.suppress(ValueError):
+                v = json.loads(line[len(_PRIVATE_ESC):])
+                line = v if isinstance(v, str) else line
+        names.add(line)
+    return names
+
+
 def _read_private_dialogs(key: str) -> set[str]:
     """The names of the local-only dialogs. A list that is missing or can't be read
     never means "none": that would put private dialogs in the shared store at the
@@ -217,10 +247,7 @@ def _read_private_dialogs(key: str) -> set[str]:
     if str(p) in _PRIVATE_UNWRITTEN:
         return set(_PRIVATE_UNWRITTEN[str(p)])
     try:
-        names = {
-            line.strip() for line in p.read_text().splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        }
+        names = _parse_private(p.read_text())
     except (OSError, ValueError) as e:
         names = _PRIVATE_SEEN.get(str(p), set()) | _local_names(key)
         if names and not isinstance(e, FileNotFoundError):
@@ -257,7 +284,7 @@ def _write_private_dialogs(key: str, names: set[str]) -> None:
         if not names and not p.exists() and not _local_names(key):
             _PRIVATE_UNWRITTEN.pop(str(p), None)
             return                     # nothing local-only, and nothing said so before
-        body = _PRIVATE_HEADER + "".join(f"{n}\n" for n in sorted(names))
+        body = _PRIVATE_HEADER + "".join(f"{_private_line(n)}\n" for n in sorted(names))
         with _SAVE_LOCK:
             _datadir.note_private_root()
             tmp = _tmp_path(p)
@@ -336,6 +363,12 @@ _STORE_SEEN: dict[str, tuple] = {}
 # keeping in an unsaved-*.json when a reload drops them).
 _UNSAVED: set[str] = set()
 _UNSAVED_N = itertools.count()
+# {store key: why its last save failed}, shown as a banner until a save works
+_SAVE_FAILED: dict[str, str] = {}
+
+
+def save_failure() -> str:
+    return " ".join(list(_SAVE_FAILED.values()))
 
 
 def _store_stat(key: str) -> tuple:
@@ -369,9 +402,9 @@ def _store_stat(key: str) -> tuple:
 # ordered by modification time. Dialogs kept local-only go in dialogs-<key>.local.d.
 _INDEX = "_index.json"
 _DIALOG_FILE = re.compile(r".*~[0-9a-f]{8}\.json")
-# per folder: each dialog's digest as last read or written (a save writes only the
-# dialogs whose digest changed), and the order last read or written
-_DIGESTS: dict[str, dict[str, str]] = {}
+# per folder: what each dialog held as last read or written (a save writes only the
+# dialogs that differ), and the order last read or written
+_DIGESTS: dict[str, dict[str, tuple]] = {}
 _ORDER_SEEN: dict[str, list[str]] = {}
 
 
@@ -398,14 +431,27 @@ def _dialog_body(name: str, raw_msgs: list) -> str:
     return json.dumps({"name": name, "msgs": raw_msgs}, indent=2)
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+def _digest(raw_msgs: list) -> tuple:
+    """What a dialog held when it was last read or written, to compare with what it holds
+    now. Every save checks every dialog, so nothing is serialised here: the strings are
+    the cells' own, and comparing a string with itself takes no time. Only the lists
+    (rich outputs) are copied, so a change made inside one is seen."""
+    return tuple(tuple(copy.deepcopy(v) if v and isinstance(v, (list, dict)) else v
+                       for v in m.values()) for m in raw_msgs)
+
+
+def _raw_msg(m: "Msg") -> dict:
+    """The cell's fields as saved: asdict() without its deep copy."""
+    return {f: getattr(m, f) for f in Msg.__dataclass_fields__}
 
 
 def _parse_dialog(p: Path) -> dict | None:
     v = _parse_store(p)
-    return v if v is not None and isinstance(v.get("name"), str) \
-        and isinstance(v.get("msgs"), list) else None
+    ok = v is not None and isinstance(v.get("name"), str) and isinstance(v.get("msgs"), list) \
+        and all(isinstance(m, dict) and all(isinstance(m.get(k), str)
+                                            for k in ("id", "msg_type", "content"))
+                for m in v["msgs"])
+    return v if ok else None
 
 
 def _note(msg: str) -> None:
@@ -551,11 +597,11 @@ def _write_dir(key: str, local: bool, part: dict[str, list]) -> None:
         w, dig = d.with_name(f"{d.name}.tmp-{os.getpid()}"), {}
         _datadir.make_dirs(w)
     for name, raw in part.items():
-        body = _dialog_body(name, raw)
+        now = _digest(raw)
         f = _dialog_file(w, name)
-        if dig.get(name) != _digest(body) or not f.exists():
-            _write_dialog_store(f, body)
-            dig[name] = _digest(body)
+        if dig.get(name) != now or not f.exists():
+            _write_dialog_store(f, _dialog_body(name, raw))
+            dig[name] = now
     order = list(part)
     if (part or not local) and (fresh or _ORDER_SEEN.get(str(d)) != order
                                 or not (d / _INDEX).exists()):
@@ -629,6 +675,10 @@ def _hide_old_copies(key: str, name: str) -> None:
             _move_out(f, _free_name(new / f.relative_to(root).parent
                                     / f"{stem}.local{f.name[len(stem):]}"))
     sd, keep = _snapshot_dir(index), _snapshot_dir(_dir_path(key, True) / _INDEX)
+    # damaged copies set aside by a recovery: unreadable as JSON, but the text is in them
+    shared = _dialog_file(_dir_path(key), name)
+    for f in shared.parent.glob(f"{glob.escape(shared.name)}*.corrupt-*"):
+        _move_out(f, _free_name(keep / f"{stem}.local.d__{f.name}"))
     for f in sd.glob(f"{glob.escape(stem)}.d__*.json") if sd.is_dir() else ():
         if (v := _parse_dialog(f)) and has(v["name"], v["msgs"]):
             _move_out(f, _free_name(keep / f"{stem}.local{f.name[len(stem):]}"))
@@ -797,8 +847,7 @@ def _adopt_private() -> None:
         key = f.name.removeprefix("dialogs-").removesuffix(".private")
         try:
             if f.name.endswith(".private") and dst.exists():
-                names = {x.strip() for x in f.read_text().splitlines()
-                         if x.strip() and not x.lstrip().startswith("#")}
+                names = _parse_private(f.read_text())
                 _write_private_dialogs(key, names | _read_private_dialogs(key))
                 f.unlink()
             elif _same_content(f, dst):          # an earlier move stopped before this
@@ -860,10 +909,10 @@ def _load_dialogs(key: str) -> dict[str, list[Msg]]:
             d = _dir_path(key, local)
             if d.is_dir():             # what a save would write for each, so unchanged ones are skipped
                 seen = [n for n in got if n not in added[local]]   # merged ones are not on disk yet
-                _DIGESTS[str(d)] = {n: _digest(_dialog_body(n, [asdict(m) for m in out[n]]))
+                _DIGESTS[str(d)] = {n: _digest([_raw_msg(m) for m in out[n]])
                                     for n in seen if n not in twice}
                 if local:                  # on disk under the old name until the next save
-                    _DIGESTS[str(d)].update(dict.fromkeys(twice.values(), ""))
+                    _DIGESTS[str(d)].update(dict.fromkeys(twice.values()))
                 _ORDER_SEEN[str(d)] = [twice.get(n, n) for n in seen]
         return out
 
@@ -927,7 +976,7 @@ def _save_dialogs(key: str, dialogs: dict[str, list[Msg]]) -> None:
             # list() copies are atomic in CPython, so another thread adding a
             # dialog or cell mid-save can't break the iteration
             for name, msgs in list(dialogs.items()):
-                raw_msgs = [asdict(m) for m in list(msgs)]
+                raw_msgs = [_raw_msg(m) for m in list(msgs)]
                 if name in private_names:
                     private[name] = raw_msgs
                 else:
@@ -940,11 +989,15 @@ def _save_dialogs(key: str, dialogs: dict[str, list[Msg]]) -> None:
             _prune_dir(key, True, private, set(public))
             _STORE_SEEN[key] = _store_stat(key)
             _UNSAVED.discard(key)
+            _SAVE_FAILED.pop(key, None)
         except _datadir.StoreRefused as e:
             _UNSAVED.add(key)
             _datadir.warn_refused(e)
         except OSError as e:           # never let a disk hiccup break the app,
                                        # but don't hide it either
+            _UNSAVED.add(key)          # a reload keeps a copy of what never reached the disk
+            _SAVE_FAILED[key] = (f"Your last changes could not be saved ({e}). They are only in "
+                                 "memory; Dandelion tries again at the next change.")
             print(f"[dandelion] WARNING: could not save {p}: {e}", file=sys.stderr)
 
 
@@ -1388,22 +1441,27 @@ class _InMemoryBackend:
         return m
 
     def rename(self, old: str, new: str) -> None:
-        _rename_in(self._dialogs, old, new)
         # Carry the local-only flag across a rename — otherwise a renamed private
-        # dialog silently becomes public and lands in the committed store.
-        key = getattr(self, "_store_key", None)
-        new = (new or "").strip()
-        if key and new and new != old:
-            names = _read_private_dialogs(key)
-            if old in names:
-                names.discard(old)
-                names.add(new)
-                _write_private_dialogs(key, names)
-        self._save()
+        # dialog silently becomes public and lands in the committed store. Locked, so
+        # another thread's save can't land between the two and write it there.
+        with _SAVE_LOCK:
+            _rename_in(self._dialogs, old, new)
+            key = getattr(self, "_store_key", None)
+            new = (new or "").strip()
+            if new and new != old:
+                self._undo = [(new if d == old else d, prev, m) for d, prev, m in self._undo]
+                names = _read_private_dialogs(key) if key else set()
+                if old in names:
+                    names.discard(old)
+                    names.add(new)
+                    _write_private_dialogs(key, names)
+            self._save()
 
     def delete_dialog(self, dialog: str) -> bool:
         """Remove a whole dialog (and its cells). Returns whether it existed."""
-        if dialog in self._dialogs:
+        with _SAVE_LOCK:
+            if dialog not in self._dialogs:
+                return False
             del self._dialogs[dialog]
             key = getattr(self, "_store_key", None)      # drop any stale private entry
             if key:
@@ -1413,7 +1471,6 @@ class _InMemoryBackend:
                     _write_private_dialogs(key, names)
             self._save()
             return True
-        return False
 
     def is_private(self, dialog: str) -> bool:
         """Whether `dialog` is kept local-only (out of the committed/synced store)."""
@@ -1429,15 +1486,16 @@ class _InMemoryBackend:
         key = getattr(self, "_store_key", None)
         if not key:
             return False
-        names = _read_private_dialogs(key)
-        new = (dialog not in names) if private is None else bool(private)
-        if new:
-            names.add(dialog)
-        else:
-            names.discard(dialog)
-        _write_private_dialogs(key, names)
-        self._save()                  # re-split public/local per the updated list
-        return new
+        with _SAVE_LOCK:
+            names = _read_private_dialogs(key)
+            new = (dialog not in names) if private is None else bool(private)
+            if new:
+                names.add(dialog)
+            else:
+                names.discard(dialog)
+            _write_private_dialogs(key, names)
+            self._save()              # re-split public/local per the updated list
+            return new
 
     def reorder(self, dialog: str, ordered_ids: list[str]) -> None:
         """Reorder a dialog's cells to match `ordered_ids` (from a drag). Any id
@@ -1483,6 +1541,29 @@ class _InMemoryBackend:
         m = replace(src, id="_" + uuid.uuid4().hex[:8], rich=list(src.rich))
         self._dialogs.setdefault(dst_dialog, []).append(m)
         self._save()
+        return m
+
+    def duplicate(self, src: str, dst: str) -> None:
+        """Copy a whole dialog into a new one, with one save. The copy of a local-only
+        dialog is local-only too, from the first write."""
+        with _SAVE_LOCK:
+            if dst in self._dialogs:
+                raise ValueError(f"A dialog named '{dst}' already exists.")
+            key = getattr(self, "_store_key", None)
+            names = _read_private_dialogs(key) if key else set()
+            if src in names:
+                _write_private_dialogs(key, names | {dst})
+            self._dialogs[dst] = [replace(m, id="_" + uuid.uuid4().hex[:8], rich=list(m.rich))
+                                  for m in list(self._dialogs.get(src, []))]
+            self._save()
+
+    def set_source(self, dialog: str, msg_id: str, content: str) -> Msg | None:
+        """Change a cell's source but keep its output (unlike `update`): for edits that
+        don't change what the code does, such as an `#| export` line."""
+        m = self._find(dialog, msg_id)
+        if m is not None and m.content != content:
+            m.content = content
+            self._save()
         return m
 
 
@@ -1632,10 +1713,10 @@ class HttpKernelBackend(_InMemoryBackend):
         try:
             return self._get(f"/exec_poll?dialog={quote(dialog)}&run_id={quote(run_id)}")
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            # A poll failure ends the stream with a readable error rather than
-            # hanging the SSE generator forever.
+            # The run itself may well be going on (a tunnel that dropped for a moment):
+            # the caller decides how long to keep asking.
             return {"output": f"[kernel error: {e}]", "done": True, "rich": [],
-                    "error": str(e), "interrupted": False}
+                    "error": str(e), "interrupted": False, "unreachable": True}
 
     def exec_stop(self, dialog: str, run_id: str) -> dict:
         try:
@@ -1663,9 +1744,14 @@ class HttpKernelBackend(_InMemoryBackend):
             # Give the AI the notebook so far (cells above this one) as context,
             # the way a real SolveIt dialog does.
             context = build_context(self._dialogs.get(dialog, []), upto_id=msg_id)
-            r = self._post("/prompt", {"dialog": dialog, "content": source,
-                                       "model": m.model or _fallback_model(),
-                                       "context": context, "mode": m.ai_mode})
+            try:
+                r = self._post("/prompt", {"dialog": dialog, "content": source,
+                                           "model": m.model or _fallback_model(),
+                                           "context": context, "mode": m.ai_mode})
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if m.output:                 # a failed re-ask keeps the earlier answer
+                    return m
+                r = {"output": f"_[no answer: the kernel server did not respond ({e})]_"}
             return self.store_result(dialog, msg_id, source, r["output"]) or m
         return m
 

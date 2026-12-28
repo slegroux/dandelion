@@ -31,9 +31,12 @@ def _code_outputs(m) -> list:
         t, data = item.get("type", ""), item.get("data", "")
         if t in ("image/png", "image/jpeg"):
             outs.append({"output_type": "display_data", "data": {t: data}, "metadata": {}})
-        elif t == "text/html":
+        elif t in ("text/html", "image/svg+xml") and isinstance(data, str):
             outs.append({"output_type": "display_data",
-                         "data": {"text/html": _lines(data)}, "metadata": {}})
+                         "data": {t: _lines(data)}, "metadata": {}})
+        elif t == "audio/wav":                     # as a player: Jupyter shows no bare audio
+            outs.append({"output_type": "display_data", "data": {"text/html": [
+                f'<audio controls src="data:audio/wav;base64,{data}"></audio>']}, "metadata": {}})
     return outs
 
 
@@ -65,7 +68,19 @@ def to_ipynb(msgs) -> dict:
                          "language_info": {"name": "python"}}}
 
 
+def _fence(text: str, lang: str = "") -> str:
+    """`text` as a code block, in a fence longer than any run of backticks in it."""
+    ticks = "`" * max(3, 1 + max(map(len, re.findall(r"`+", text or "")), default=0))
+    return f"{ticks}{lang}\n{text}\n{ticks}"
+
+
 def _inline_image(n: int, k: int, item: dict) -> str:
+    if item["type"] == "image/svg+xml":            # text, not base64 like the others
+        try:
+            data = base64.b64encode(_image_bytes(item["type"], item.get("data"))).decode()
+        except TypeError:
+            return "*[image not exported]*"
+        return f"![output](data:image/svg+xml;base64,{data})"
     return f"![output](data:{item['type']};base64,{item['data']})"
 
 
@@ -75,14 +90,18 @@ def to_markdown(msgs, image=_inline_image) -> str:
     out = []
     for n, m in enumerate(msgs, 1):
         if m.msg_type == "code":
-            out.append(f"```python\n{m.content}\n```")
+            out.append(_fence(m.content, "python"))
             if m.output:
-                out.append(f"```\n{m.output}\n```")
+                out.append(_fence(m.output))
             k = 0
             for item in m.rich:
                 if item.get("type", "").startswith("image/"):
                     k += 1
                     out.append(image(n, k, item))
+                elif item.get("type") == "text/html":  # a table: Markdown takes HTML as it is
+                    from .blog import _sanitize
+                    # a blank line would end the HTML block
+                    out.append(re.sub(r"\n\s*\n", "\n", _sanitize(item.get("data") or "").strip()))
         elif m.msg_type == "note":
             out.append(m.content)
         else:

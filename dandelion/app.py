@@ -29,7 +29,7 @@ from starlette.datastructures import UploadFile
 
 from .targets import (get_target, list_targets, list_models,
                       effective_default_model)
-from .client import (connect, build_context, collect_images, count_image_outputs,
+from .client import (connect, save_failure, build_context, collect_images, count_image_outputs,
                      est_tokens, _InMemoryBackend, MockBackend, HttpKernelBackend, KernelBusy)
 from .claude_cli import (stream as stream_claude, call as call_claude,
                          cost_for, CLI_MODELS, AI_MODES, DEFAULT_MODE)
@@ -339,6 +339,36 @@ SESSIONS: dict[str, dict] = {}
 _CUR_SID: contextvars.ContextVar[str | None] = contextvars.ContextVar("sk_sid", default=None)
 
 
+# The dialog of the page this request came from ({"dialog": name}), when the browser says
+# which it is. The cookie is one per browser, so with two tabs open it names the dialog
+# opened last, which may not be the one clicked in.
+_TAB: contextvars.ContextVar[dict | None] = contextvars.ContextVar("tab", default=None)
+# Where a dialog went: old name -> new name, or None when it was deleted.
+_MOVED: dict[str, str | None] = {}
+
+
+def _live_name(name: str) -> str | None:
+    """`name`, or what it was renamed to; None if there is no such dialog (any more).
+    A page can outlive its dialog: deleted, renamed before a restart, or on the target
+    used before. Taking its name as it is would make a new dialog under it, and a
+    local-only one would then be saved, name and text, where dialogs may sync."""
+    backend = STATE["backend"]
+    if name not in _MOVED and not isinstance(backend, _InMemoryBackend):
+        return name                              # SolveIt can't list its dialogs
+    names, seen = set(backend.list_dialogs() or []), set()
+    while name in _MOVED and name not in names and name not in seen:
+        seen.add(name)
+        name = _MOVED[name]
+    if name is None or name in names or not isinstance(backend, _InMemoryBackend):
+        return name
+    return name if name == "demo/welcome" else None      # the start page may not exist yet
+
+
+def _missing(name: str) -> str:
+    return f"“{name}” was deleted" if name in _MOVED else \
+        f"“{name}” is not among the dialogs of “{STATE['target_name']}”"
+
+
 def _overlay() -> dict | None:
     """The current session's per-tab overlay dict, or None when no session is in
     scope (→ callers fall back to the shared global STATE)."""
@@ -351,6 +381,8 @@ def _overlay() -> dict | None:
 def cur(key: str, default=None):
     """Read a per-tab key: the session overlay if it holds this key, else the
     shared global STATE (which is also the no-session/back-compat path)."""
+    if key == "dialog" and (tab := _TAB.get()):
+        return tab["dialog"]
     ov = _overlay()
     if ov is not None and key in ov:
         return ov[key]
@@ -360,6 +392,8 @@ def cur(key: str, default=None):
 def set_cur(key: str, value) -> None:
     """Write a per-tab key into the current session overlay; with no session in
     scope, write the shared global STATE (back-compat for direct calls)."""
+    if key == "dialog" and (tab := _TAB.get()):
+        tab["dialog"] = value
     ov = _overlay()
     with _STATE_LOCK:
         if ov is not None:
@@ -549,8 +583,16 @@ def use_target(name: str):
         groupslib.refresh()
     except OSError as e:
         _dbg(f"sidebar arrangement not refreshed: {e}")
-    if cur("dialog") not in (backend.list_dialogs() or [cur("dialog")]):
-        set_cur("dialog", backend.list_dialogs()[0] if backend.list_dialogs() else "demo/welcome")
+    if isinstance(backend, _InMemoryBackend):
+        # No session keeps the name of a dialog that isn't here: it would be made anew.
+        names = backend.list_dialogs()
+        first = names[0] if names else "demo/welcome"
+        with _STATE_LOCK:
+            for held in (STATE, *SESSIONS.values()):
+                if held.get("dialog") is not None and held["dialog"] not in names:
+                    held["dialog"] = first
+        if cur("dialog") not in names:
+            _set_dialog(first)
 
 
 def _ensure_target() -> None:
@@ -793,12 +835,14 @@ def Sidebar():
     )
 
 
-def _cell_textarea(m, code=False):
+def _cell_textarea(m, code=False, fresh=False):
     """The editable source of a cell. One line tall by default; JS auto-grows it."""
     attrs = {"name": "content", "id": f"ta-{m.id}", "rows": "1",
              "cls": "cell-edit code-edit" if code else "cell-edit"}
     if code:
         attrs["spellcheck"] = "false"
+    if fresh:
+        attrs["data-fresh"] = "1"         # opened by this render: it takes the cursor
     return Textarea(m.content, **attrs)
 
 
@@ -868,10 +912,17 @@ def _copy_menu(mid):
     others = [d for d in (backend.list_dialogs() or []) if d != cur("dialog")]
     if not others or not hasattr(backend, "copy_cell"):
         return None
-    items = [_stream_btn(d, "/cell/copy", cls="ins-item", vals={"id": mid, "target": d})
-             for d in others]
-    return _dropdown(_icon("copy", 15), Span("Copy to dialog", cls="ins-col-head"), *items,
+    # The list is fetched when the menu opens: every dialog in every cell's menu made up
+    # most of the page (4 MB with 120 cells and 150 dialogs).
+    return _dropdown(_icon("copy", 15), Span("Copy to dialog", cls="ins-col-head"),
+                     Div(hx_get=f"/cell/copy-menu?id={mid}", hx_swap="outerHTML",
+                         hx_trigger="toggle once from:closest details"),
                      title="Copy this cell into another dialog", menu_cls="type-menu copy-menu")
+
+
+def _copy_items(mid):
+    return [_stream_btn(d, "/cell/copy", cls="ins-item", vals={"id": mid, "target": d})
+            for d in (STATE["backend"].list_dialogs() or []) if d != cur("dialog")]
 
 
 def _current_export_target(content: str) -> tuple[str | None, str]:
@@ -1051,7 +1102,8 @@ def _output_views(m):
             out.append(Div(
                 Div(Span(Span(cls="spinner"), "Running…", cls="thinking"), stop, cls="who"),
                 Pre(m.output or "", cls="out", id=f"exec-{m.id}",
-                    **{"data-exec-url": url}),
+                    **{"data-exec-url": url, "data-seq": str(list(STATE["pending_run"]).index(
+                       (cur("dialog"), m.id)) if (cur("dialog"), m.id) in STATE["pending_run"] else 0)}),
                 cls="exec-live"))
             return out
         if m.output:
@@ -1166,7 +1218,13 @@ def MsgRow(m, num=None):
     if m.msg_type == "code":
         primary += _fade_buttons(m)
     return Div(_head(m, primary, num=num), _rendered_content(m), *_output_views(m),
-               cls=_rowcls(m), id=f"cell-{m.id}")
+               cls=_rowcls(m), id=f"cell-{m.id}", **{"data-rev": _rev(m)})
+
+
+def _rev(m) -> str:
+    """Changes with the cell's source: an open editor is only put back over the same text."""
+    import zlib
+    return f"{zlib.crc32((m.content or '').encode('utf-8', 'surrogatepass')):x}"
 
 
 def _fade_buttons(m):
@@ -1190,7 +1248,7 @@ def _fade_buttons(m):
         title="Turn this worked code into a fill-in-the-blank exercise below")]
 
 
-def _cell_edit(m, num=None, focus_start: bool = False):
+def _cell_edit(m, num=None, focus_start: bool = False, fresh: bool = False):
     """A cell switched into edit mode: a raw editor + Save/Run/Ask + Cancel."""
     mid = m.id
     path = "/cell/save" if m.msg_type == "note" else "/cell/run"
@@ -1221,9 +1279,9 @@ def _cell_edit(m, num=None, focus_start: bool = False):
     js = (_code_editor_js(mid, focus_start)
           if m.msg_type == "code" else _focus_js(mid, focus_start))
     return Div(_head(m, primary, num=num, show_actions=True),
-               _cell_textarea(m, code=(m.msg_type == "code")),
+               _cell_textarea(m, code=(m.msg_type == "code"), fresh=fresh),
                *_output_views(m), Script(js),
-               cls=_rowcls(m) + " editing", id=f"cell-{mid}")
+               cls=_rowcls(m) + " editing", id=f"cell-{mid}", **{"data-rev": _rev(m)})
 
 
 # Editor init for an edit-mode cell. CodeMirror highlights Python as you type and
@@ -1590,9 +1648,25 @@ STREAM_JS = """
   // Live AI answers: connect a vanilla EventSource for each streaming bubble.
   // 'msg' events carry the cumulative rendered markdown; 'done' closes the stream.
   // Runs on every #stream (re)render so newly-inserted placeholders get wired.
+  // A browser keeps at most 6 connections to one server, over all tabs: with more than
+  // that open for streams, no other request gets through and the page looks frozen. So
+  // the ones whose element is gone are closed, and only the first few are opened: the
+  // others follow when one ends (each end re-renders #stream).
+  var MAX_STREAMS = 3;
+  var here = document.getElementById('stream');        // the new one, while both are in the page
+  window.__streams = (window.__streams || []).filter(function(x){
+    if(here && here.contains(x.el) && x.es.readyState !== 2) return true;
+    x.es.close(); return false;
+  });
+  function openStream(el, url){
+    var es = new EventSource(url);
+    window.__streams.push({el: el, es: es});
+    return es;
+  }
   document.querySelectorAll('[data-stream-url]').forEach(function(el){
-    if(el.__streaming) return; el.__streaming = true;
-    var es = new EventSource(el.getAttribute('data-stream-url'));
+    if(el.__streaming || !here.contains(el) || window.__streams.length >= MAX_STREAMS) return;
+    el.__streaming = true;
+    var es = openStream(el, el.getAttribute('data-stream-url'));
     es.addEventListener('msg', function(e){
       var s = el.closest('.stream');
       // Follow the stream ONLY when the viewport is already at the bottom (a
@@ -1617,8 +1691,14 @@ STREAM_JS = """
       renderMath(el); renderMermaid(el); addCopyButtons(el);  // diagrams only once source is complete
       es.close(); el.removeAttribute('data-stream-url'); el.__streaming = false;
       // The AI's tools edited cells this turn — refresh #stream so they appear.
-      if(e && e.data && e.data.indexOf('reload') >= 0 && window.htmx){
+      var row = el.closest('.row');
+      if(!window.htmx) return;
+      if(e && e.data && e.data.indexOf('reload') >= 0){
         window.htmx.ajax('GET', '/stream/refresh', {target:'#stream', swap:'outerHTML'});
+      } else if(row && !row.querySelector('.cell-edit')){
+        // The cell at rest: its answer can be edited, its code split into cells.
+        window.htmx.ajax('GET', '/cell/view?id=' + row.id.replace('cell-', ''),
+                         {target:'#' + row.id, swap:'outerHTML'});
       }
     });
     es.onerror = function(){ es.close(); };
@@ -1628,13 +1708,17 @@ STREAM_JS = """
   // 'msg' events carry the accumulated stdout/stderr (a <pre>) as it streams;
   // 'done' persists server-side and reloads #stream so the finished cell (plots,
   // normal Run button) renders. Mirrors the answer-streaming loop above.
-  document.querySelectorAll('[data-exec-url]').forEach(function(el){
-    if(el.__execing) return; el.__execing = true;
-    var es = new EventSource(el.getAttribute('data-exec-url'));
+  Array.prototype.slice.call(document.querySelectorAll('[data-exec-url]')).sort(function(a, b){
+    return a.getAttribute('data-seq') - b.getAttribute('data-seq');    // started first = ends first
+  }).forEach(function(el){
+    if(el.__execing || !here.contains(el) || window.__streams.length >= MAX_STREAMS) return;
+    el.__execing = true;
+    var es = openStream(el, el.getAttribute('data-exec-url'));
     es.addEventListener('msg', function(e){
       var s = el.closest('.stream');                   // stick to bottom only if already there
       var stick = s && (s.scrollHeight - s.scrollTop - s.clientHeight) < 80;
-      el.innerHTML = e.data;                           // cumulative output snapshot
+      var box = document.createElement('div'); box.innerHTML = e.data;
+      el.textContent = box.textContent;                // cumulative output snapshot (el is the <pre>)
       if(stick) s.scrollTop = s.scrollHeight;
     });
     es.addEventListener('done', function(e){
@@ -1984,7 +2068,7 @@ def Stream():
             cls="empty"), cls="wrap")
     else:
         rows = [
-            _cell_edit(m, num=i, focus_start=(m.id == focus_start))
+            _cell_edit(m, num=i, focus_start=(m.id == focus_start), fresh=True)
             if m.id == editing else MsgRow(m, num=i)
             for i, m in enumerate(msgs, 1)
         ]
@@ -2086,7 +2170,7 @@ def TitleEditor():
     return Form(
         Input(name="new", value=cur("dialog"), cls="title-edit",
               title="Rename this dialog — press Enter",
-              onblur="this.form.submit()",
+              onblur="if(this.value!==this.defaultValue)this.form.submit()",
               onkeydown="if(event.key==='Enter'){event.preventDefault();this.form.submit();}"),
         Input(type="hidden", name="old", value=cur("dialog")),
         method="post", action="/rename", cls="title-form",
@@ -2571,7 +2655,9 @@ def _ro_banner(oob: bool = False):
     _ReadOnlyBanner adds it out-of-band to htmx partials, which never re-render it."""
     lease = _lease_banner()
     root = datadir.store_refusal() if not lease else datadir._root_refusal()
-    return Div(*([Div("⚠ ", root, cls="banner")] if root else []), *([lease] if lease else []),
+    failed = save_failure()                      # a disk error on the last save
+    return Div(*[Div("⚠ ", t, cls="banner") for t in (root, failed) if t],
+               *([lease] if lease else []),
                id="ro-banner", hx_get="/lease/status", hx_trigger="every 30s",
                hx_swap="outerHTML", **({"hx_swap_oob": "true"} if oob else {}))
 
@@ -2690,7 +2776,13 @@ def Page():
                     cls="toc", id="toc"),
                 cls="cols"),
             cls="app" + (" paper-open" if STATE.get("paper") else ""),
-        ), Script(src="/static/js/toc.js"), Script(src="/static/js/msglink.js")),
+        ),
+            # The address names the dialog: a reload shows this one again (and never
+            # repeats a POST or /new), and requests tell the server which tab they're from.
+            Script("(function(){var s=document.getElementById('stream');if(s)history.replaceState("
+                   "null,'','/open?dialog='+encodeURIComponent(s.getAttribute('data-dialog'))"
+                   "+location.hash);})();"),
+            Script(src="/static/js/toc.js"), Script(src="/static/js/msglink.js")),
     )
 
 
@@ -2736,6 +2828,7 @@ _LOCAL_HDRS = (
     Script(src="/vendor/python.min.js"),
     Script(src="/vendor/placeholder.min.js"),
     Script(src="/vendor/show-hint.min.js"),     # Ctrl+Space completion dropdown
+    Script(src="/static/js/drafts.js"),                            # keeps open editors across swaps
     Script(src="/static/js/comment.js"),                           # defines window.__toggleComment (Cmd/Ctrl+/)
     Script(src="/static/js/complete.js"),                          # defines window.__kernelHint
     Script(src="/static/js/stream_sel.js"),                        # Ask-AI bubble over dialog-stream selections
@@ -2885,6 +2978,17 @@ class _SessionScope:
                         return val
         return None
 
+    @staticmethod
+    def _page_dialog(scope) -> str | None:
+        """The dialog of the page that sent this request: every page's address is
+        /open?dialog=<name> (see Page)."""
+        from urllib.parse import parse_qs, urlsplit
+        h = dict(scope.get("headers", []))
+        url = urlsplit((h.get(b"hx-current-url") or h.get(b"referer") or b"").decode("latin-1"))
+        if url.path != "/open" or url.netloc != h.get(b"host", b"").decode("latin-1"):
+            return None
+        return (parse_qs(url.query).get("dialog") or [None])[0]
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -2893,7 +2997,15 @@ class _SessionScope:
         minted = sid is None
         if minted:
             sid = secrets.token_urlsafe(16)
+        page = self._page_dialog(scope) if STATE.get("backend") is not None else None
+        name = _live_name(page) if page else None
+        if page and not name and scope["method"] == "POST" \
+                and scope["path"].startswith(("/cell/", "/send", "/kernel/")):
+            await _gone(f"{_missing(page)}, so this was not saved.")(
+                scope, receive, send)
+            return
         token = _CUR_SID.set(sid)
+        tab_token = _TAB.set({"dialog": name} if name else None)
 
         async def _send(message):
             if minted and message["type"] == "http.response.start":
@@ -2908,10 +3020,18 @@ class _SessionScope:
             await self.app(scope, receive, _send)
         finally:
             _CUR_SID.reset(token)
+            _TAB.reset(tab_token)
+
+
+def _gone(text: str):
+    """409: what this was meant for is no longer there. The page shows the text and keeps
+    what was typed (drafts.js)."""
+    from starlette.responses import PlainTextResponse
+    return PlainTextResponse(text, status_code=409)
 
 
 def _oob_banner() -> bytes:
-    return to_xml(_ro_banner(oob=True)).encode() if datadir.store_refusal() else b""
+    return to_xml(_ro_banner(oob=True)).encode() if datadir.store_refusal() or save_failure() else b""
 
 
 class _QuietLeasePoll(logging.Filter):
@@ -2979,23 +3099,30 @@ def _resolve_target_on_startup():
 
 
 @rt("/vendor/{fname:path}")
-def vendor(fname: str):
+def vendor(fname: str, request=None):
     """Serve a vendored front-end asset (with a path-traversal guard)."""
-    from starlette.responses import FileResponse, PlainTextResponse
-    p = (_VENDOR_DIR / fname).resolve()
-    if p.is_relative_to(_VENDOR_DIR.resolve()) and p.is_file():
-        return FileResponse(p)
-    return PlainTextResponse("not found", status_code=404)
+    return _asset(_VENDOR_DIR, fname, request)
+
+
+def _asset(root: Path, fname: str, request):
+    """A file under `root`. The browser keeps its copy and asks whether it changed, so a
+    page load doesn't send the libraries (about 700 KB) again."""
+    from starlette.responses import FileResponse, PlainTextResponse, Response
+    p = (root / fname).resolve()
+    if not (p.is_relative_to(root.resolve()) and p.is_file()):
+        return PlainTextResponse("not found", status_code=404)
+    st = p.stat()
+    r = FileResponse(p, stat_result=st, headers={"Cache-Control": "no-cache"})
+    if request is not None and request.headers.get("if-none-match") == r.headers["etag"]:
+        return Response(status_code=304, headers={"ETag": r.headers["etag"],
+                                                  "Cache-Control": "no-cache"})
+    return r
 
 
 @rt("/static/{fname:path}")
-def static(fname: str):
+def static(fname: str, request=None):
     """Serve a bundled JS/CSS asset from dandelion/static (path-traversal guarded)."""
-    from starlette.responses import FileResponse, PlainTextResponse
-    p = (_STATIC_DIR / fname).resolve()
-    if p.is_relative_to(_STATIC_DIR.resolve()) and p.is_file():
-        return FileResponse(p)
-    return PlainTextResponse("not found", status_code=404)
+    return _asset(_STATIC_DIR, fname, request)
 
 
 @rt("/")
@@ -3028,7 +3155,8 @@ def settings_post(ANTHROPIC_API_KEY: str = "", ZHIPU_API_KEY: str = "",
             secrets_store.save(env, val)
     if default_model:
         STATE["model"] = default_model
-    use_target(STATE["target_name"])         # reconnect so new key takes effect
+    if not (datadir.store_refusal() or save_failure()):    # it would drop what isn't saved yet
+        use_target(STATE["target_name"])     # reconnect so new key takes effect
     return SettingsPage(saved=True)
 
 
@@ -3097,14 +3225,17 @@ def libraries_get():
 def library_add(name: str = "", pkg: str = "", path: str = ""):
     try:
         libraries.add(name, pkg or None, path or None)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         return LibrariesPage(result={"error": str(e)})
     return LibrariesPage(saved=True)
 
 
 @rt("/library/remove", methods=["post"])
 def library_remove(name: str = ""):
-    libraries.remove(name)
+    try:
+        libraries.remove(name)
+    except OSError as e:
+        return LibrariesPage(result={"error": f"not removed: {e}"})
     return LibrariesPage()
 
 
@@ -3113,7 +3244,10 @@ def library_build(name: str = ""):
     lib = libraries.get(name)
     if lib is None:
         return LibrariesPage(result={"error": f"no library named '{name}'"})
-    res = nbdev_export.build_library(STATE["backend"], name, lib["path"], lib["pkg"])
+    try:
+        res = nbdev_export.build_library(STATE["backend"], name, lib["path"], lib["pkg"])
+    except (ValueError, OSError) as e:
+        return LibrariesPage(result={"error": str(e)})
     return LibrariesPage(result={"name": name, "path": lib["path"], **res})
 
 
@@ -3132,15 +3266,16 @@ def library_use(name: str = ""):
 
 
 @rt("/cell/export-to", methods=["post"])
-def cell_export_to(id: str, lib: str = "", module: str = "core"):
+def cell_export_to(id: str, lib: str = "", module: str = "core", draft: str = None):
     """Tag a code cell into `<lib>:<module>` (the per-cell library picker)."""
+    _keep_draft(id, draft)
     backend = STATE["backend"]
     m = _msg_by_id(backend, cur("dialog"), id)
     if m is not None and m.msg_type == "code" and lib.strip():
         target = f"{lib.strip()}:{module.strip() or 'core'}"
         new = export.set_export_target(m.content, target)
         if isinstance(backend, _InMemoryBackend):
-            m.content = new
+            backend.set_source(cur("dialog"), id, new)       # keeps the output
         elif hasattr(backend, "update"):
             backend.update(cur("dialog"), id, new)
     return Stream()
@@ -3156,10 +3291,10 @@ def _rename_one(old: str, new: str) -> None:
         raise ValueError(f"No dialog named '{old}'.")
     backend.rename(old, new)
     try:
-        from . import codex_cli
         codex_cli.rename(old, new)
+        claude_cli.rename(old, new)
     except Exception:  # noqa: BLE001 — session carry is best-effort
-        _dbg(f"codex rename({old!r}, {new!r}) failed")
+        _dbg(f"CLI session rename({old!r}, {new!r}) failed")
     # Every tab that has `old` open follows it; a stale name would otherwise be
     # recreated as an empty dialog on that tab's next render.
     with _STATE_LOCK:
@@ -3174,19 +3309,27 @@ def _rename_one(old: str, new: str) -> None:
         for going in (_ANSWERS, STATE["pending_run"]):
             for d, mid in [k for k in going if k[0] == old]:
                 going[(new, mid)] = going.pop((d, mid))
+        paper = STATE.get("paper")
+        if paper and paper.get("dialog") == old:
+            paper["dialog"] = new
+    _MOVED.pop(new, None)
+    _MOVED[old] = new
+    _move_paper_source(old, new)
     if cur("dialog") == old:
         _set_dialog(new)
 
 
 @rt("/rename", methods=["post"])
 def rename_dialog(old: str, new: str):
-    new = (new or "").strip()
-    if new and new != old:
+    """Rename from the title above the notebook."""
+    target = _clean_path(new)
+    if target and target != old:
         try:
-            _rename_one(old, new)
-            _set_dialog(new)
+            _rename_one(old, target)
+            groupslib.rename_dialog(old, target)
+            _set_dialog(target)
         except ValueError as e:
-            STATE["warning"] = str(e)          # surfaced as the banner
+            set_cur("flash", f"Not renamed: {e}")
     return Page()
 
 
@@ -3330,7 +3473,14 @@ def sidebar_collapse(path: str, collapsed: int = 1):
 
 @rt("/open")
 def open_dialog(dialog: str):
-    _set_dialog(dialog)
+    name = _live_name(dialog)
+    if name:
+        _set_dialog(name)
+    else:
+        backend = STATE["backend"]
+        if _live_name(cur("dialog")) is None:    # never bring it back as an empty one
+            _set_dialog((backend.list_dialogs() or ["demo/welcome"])[0])
+        set_cur("flash", f"{_missing(dialog)}.")
     return Page()
 
 
@@ -3352,6 +3502,17 @@ def _delete_dialogs(targets: list[str]):
     if hasattr(backend, "delete_dialog"):
         for d in targets:
             backend.delete_dialog(d)
+            _MOVED[d] = None
+    if hasattr(backend, "reset"):                  # its variables go too; the kernel may be down
+        threading.Thread(target=lambda: [backend.reset(d) for d in targets], daemon=True).start()
+    with _STATE_LOCK:
+        paper = STATE.get("paper")
+        if paper and paper.get("dialog") in targets:
+            paper.pop("dialog")
+        for k in [k for k in STATE["pending_run"] if k[0] in targets]:
+            del STATE["pending_run"][k]
+    for d in targets:
+        _move_paper_source(d, None)
     for d in targets:                              # evict any lingering CLI session/cost
         try:
             from . import claude_cli
@@ -3383,6 +3544,8 @@ def dialog_private(dialog: str):
     backend = STATE["backend"]
     if hasattr(backend, "set_private"):
         backend.set_private(dialog)
+        if not _may_note_paper(dialog):
+            _move_paper_source(dialog, None)
         groupslib.refresh()
     return Page()
 
@@ -3390,17 +3553,15 @@ def dialog_private(dialog: str):
 @rt("/dialog/duplicate", methods=["post"])
 def dialog_duplicate(dialog: str):
     """Copy an entire dialog's cells into a fresh '<name> copy' dialog, then open
-    it. Reuses the per-cell copy so each clone gets its own id/rich list."""
+    it. A local-only dialog's copy is local-only too."""
     backend = STATE["backend"]
-    if not hasattr(backend, "copy_cell"):
+    if not hasattr(backend, "duplicate"):
         return Page()
     existing = set(backend.list_dialogs())
     new = f"{dialog} copy"
     while new in existing:                       # avoid clobbering an earlier copy
         new += " copy"
-    for m in list(backend.messages(dialog)):     # snapshot: copy preserves order
-        backend.copy_cell(dialog, m.id, new)
-    backend.messages(new)                        # touch -> exists even if source was empty
+    backend.duplicate(dialog, new)
     set_cur("dialog", new)
     return Page()
 
@@ -3496,10 +3657,28 @@ def _cell_number(backend, dialog: str, mid: str):
     return None
 
 
+_NO_CELL = "This cell is no longer in the dialog, so it was not saved. Copy your text, then reload."
+
+
+def _keep_draft(id: str, draft: str | None, answer: str | None = None) -> None:
+    """Store the text typed in a cell's open editor (or in its answer's) before an action
+    that works on it (drafts.js sends it along)."""
+    backend = STATE["backend"]
+    if answer is not None and hasattr(backend, "update_output"):
+        m = _msg_by_id(backend, cur("dialog"), id)
+        if m is not None and m.msg_type == "prompt":
+            backend.update_output(cur("dialog"), id, answer)
+    if draft is not None and hasattr(backend, "update") \
+            and _msg_by_id(backend, cur("dialog"), id) is not None:
+        backend.update(cur("dialog"), id, draft)
+
+
 @rt("/cell/run", methods=["post"])
 def cell_run(id: str, content: str = ""):
     """Save a cell's edited source, then (re)execute it. Returns just the stream."""
     backend = STATE["backend"]
+    if _msg_by_id(backend, cur("dialog"), id) is None:
+        return _gone(_NO_CELL)
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
     m = _msg_by_id(backend, cur("dialog"), id)
@@ -3529,15 +3708,18 @@ def _answer_deltas(backend, dialog: str, m):
         n_images = count_image_outputs(msgs, upto_id=m.id)
     except Exception:  # noqa: BLE001 — a malformed stored output must not hang the answer
         images, notes, n_images = [], [], 0
+    # the session is matched against the notebook, which has the question as typed
+    asked = {"asked": m.content} if content != m.content else {}
     if m.model in CODEX_CLI_MODELS:
         if not n_images:
-            return "", stream_codex(dialog, content, context, model=m.model, mode=m.ai_mode)
+            return "", stream_codex(dialog, content, context, model=m.model, mode=m.ai_mode,
+                                    **asked)
         note = f"{n_images} image output(s) not sent: the Codex route is text-only"
         return f"_{note}._\n\n", stream_codex(dialog, content, context, model=m.model,
-                                              mode=m.ai_mode, image_note=note)
+                                              mode=m.ai_mode, image_note=note, **asked)
     # only the Claude route carries images
     return "", stream_claude(dialog, content, context, model=m.model, mode=m.ai_mode,
-                             images=images, image_notes=notes)
+                             images=images, image_notes=notes, **asked)
 
 
 def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
@@ -3643,6 +3825,11 @@ def stream_answer(dialog: str, id: str):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+# How long a run keeps being asked about when the kernel stops answering: a dropped
+# tunnel comes back and the run is still going. A tenth of it for a kernel on this machine.
+POLL_GRACE_S = 60.0
+
+
 @rt("/exec_stream")
 def exec_stream(dialog: str, id: str, run_id: str):
     """Server-Sent-Events: stream a code cell's execution output as it runs.
@@ -3663,8 +3850,19 @@ def exec_stream(dialog: str, id: str, run_id: str):
             return
         last = None
         last_beat = time.monotonic()
+        lost_at = None                                   # since when the kernel is silent
+        remote = getattr(getattr(backend, "target", None), "is_remote", False)
         while True:
             snap = backend.exec_poll(dialog, run_id)
+            if snap.get("unreachable"):
+                lost_at = lost_at or time.monotonic()
+                if time.monotonic() - lost_at < (POLL_GRACE_S if remote else POLL_GRACE_S / 10):
+                    yield ": keepalive\n\n"
+                    time.sleep(0.5)
+                    continue
+                snap["output"] = f"{last}\n{snap['output']}" if last else snap["output"]
+            else:
+                lost_at = None
             out = snap.get("output", "")
             if out != last:                              # push only when it changed
                 yield sse_message(Pre(out, cls="out"), event="msg")
@@ -3713,9 +3911,13 @@ def kernel_restart():
     the kernel's /reset endpoint, so the next run starts from a clean slate."""
     backend = STATE["backend"]
     dialog = cur("dialog")
-    if hasattr(backend, "reset"):
-        backend.reset(dialog)
-    set_cur("flash", "Kernel restarted — variables cleared.")
+    ok = backend.reset(dialog) if hasattr(backend, "reset") else True
+    if ok:
+        with _STATE_LOCK:                        # its running cell was stopped with it
+            for k in [k for k in STATE["pending_run"] if k[0] == dialog]:
+                del STATE["pending_run"][k]
+    set_cur("flash", "Kernel restarted — variables cleared." if ok else
+            "The kernel did not answer, so it was not restarted.")
     return Stream()
 
 
@@ -3771,6 +3973,8 @@ def internal_cells(dialog: str, tok: str = "", request=None):
     if (deny := _mcp_guard(request, tok)) is not None:
         return deny
     backend = STATE["backend"]
+    if dialog not in (backend.list_dialogs() or []):
+        return _json({"ok": False, "error": f"no dialog {dialog!r}"}, 404)
     cells = [{"id": m.id, "type": m.msg_type, "content": m.content or "",
               "output": m.output or ""} for m in backend.messages(dialog)]
     return _json({"ok": True, "cells": cells})
@@ -3816,6 +4020,8 @@ def internal_cell_insert(dialog: str, content: str = "", cell_type: str = "code"
     if cell_type not in ("code", "note", "prompt"):
         return _json({"ok": False, "error": "bad cell_type"}, 400)
     backend = STATE["backend"]
+    if dialog not in (backend.list_dialogs() or []):
+        return _json({"ok": False, "error": f"no dialog {dialog!r}"}, 404)
     if after_id and hasattr(backend, "insert") and _msg_by_id(backend, dialog, after_id):
         m = backend.insert(dialog, content, cell_type, after_id, above=False)
     else:
@@ -3851,6 +4057,8 @@ def stream_refresh():
 def cell_save(id: str, content: str = ""):
     """Save a cell's edited source without executing (used by note cells)."""
     backend = STATE["backend"]
+    if _msg_by_id(backend, cur("dialog"), id) is None:
+        return _gone(_NO_CELL)
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
     return Stream()
@@ -3880,7 +4088,9 @@ def cell_answer_save(id: str, output: str = ""):
     Only prompt cells have an editable answer, so other types are left untouched."""
     bk, d = STATE["backend"], cur("dialog")
     m = _msg_by_id(bk, d, id)
-    if m is None or m.msg_type != "prompt":
+    if m is None:
+        return _gone(_NO_CELL)
+    if m.msg_type != "prompt":
         return Stream()
     if hasattr(bk, "update_output"):
         bk.update_output(d, id, output)
@@ -3896,13 +4106,14 @@ def cell_delete(id: str):
 
 
 @rt("/cell/type", methods=["post"])
-def cell_type(id: str, msg_type: str = "code"):
+def cell_type(id: str, msg_type: str = "code", draft: str = None):
     """Convert a cell to another type in place (y=code, m=note, i=prompt), then
     open it in edit mode right there. Without this, a keyboard convert (`Esc i` to
     turn a just-inserted note into an Ask-AI cell) left the cell read-only, dropped
     focus out of the stream, and drifted the view down to the composer. Mirror
     `/cell/insert`: land the cursor in the converted cell, in view, inline."""
     backend = STATE["backend"]
+    _keep_draft(id, draft)
     if hasattr(backend, "set_type"):
         m = backend.set_type(cur("dialog"), id, msg_type)
         if m is not None:
@@ -3956,14 +4167,15 @@ def cell_pin(id: str):
 
 
 @rt("/cell/export", methods=["post"])
-def cell_export(id: str):
+def cell_export(id: str, draft: str = None):
     """Toggle this code cell's `#| export` directive (whether it's tangled into the package)."""
+    _keep_draft(id, draft)
     backend = STATE["backend"]
     m = _msg_by_id(backend, cur("dialog"), id)
     if m is not None and m.msg_type == "code":
         new = export.toggle_export(m.content)
         if isinstance(backend, _InMemoryBackend):
-            m.content = new                  # a directive is a no-op comment — keep the cell's output
+            backend.set_source(cur("dialog"), id, new)       # keeps the output
         elif hasattr(backend, "update"):
             backend.update(cur("dialog"), id, new)
     return Stream()
@@ -4039,12 +4251,19 @@ def cell_insert(id: str, msg_type: str = "", where: str = "below"):
     return Stream()
 
 
+@rt("/cell/copy-menu")
+def cell_copy_menu(id: str):
+    """The dialogs a cell can be copied to, for its ⧉ menu."""
+    return tuple(_copy_items(id))
+
+
 @rt("/cell/copy", methods=["post"])
-def cell_copy(id: str, target: str = ""):
+def cell_copy(id: str, target: str = "", draft: str = None, answer: str = None):
     """Copy a cell into another dialog (appended at its end). We stay in the current
     dialog — the stream re-renders unchanged but for a one-shot flash confirming where
     the copy landed."""
     backend = STATE["backend"]
+    _keep_draft(id, draft, answer)
     if target and target != cur("dialog") and hasattr(backend, "copy_cell"):
         m = backend.copy_cell(cur("dialog"), id, target)
         set_cur("flash", f"Copied cell to “{target}”" if m else "Couldn't copy that cell.")
@@ -4052,10 +4271,11 @@ def cell_copy(id: str, target: str = ""):
 
 
 @rt("/cell/split", methods=["post"])
-def cell_split(id: str):
+def cell_split(id: str, answer: str = None):
     """Split-to-code (SolveIt's `W`): take the fenced code blocks from a prompt's
     answer and insert them as runnable code cells just below it, in order. The
     cells aren't auto-run — the user still runs each one (small-steps contract)."""
+    _keep_draft(id, None, answer)
     backend = STATE["backend"]
     m = _msg_by_id(backend, cur("dialog"), id)
     if m is not None and m.msg_type == "prompt" and hasattr(backend, "insert"):
@@ -4109,7 +4329,7 @@ def _fade_source(msgs, idx: int):
 
 
 @rt("/cell/fade", methods=["post"])
-def cell_fade(id: str, level: int = 1):
+def cell_fade(id: str, level: int = 1, draft: str = None):
     """Fade a worked code cell into a graded exercise — a cell TRANSFORM in the
     same spirit as "Split to code" (`/cell/split`).
 
@@ -4121,6 +4341,7 @@ def cell_fade(id: str, level: int = 1):
     backend = STATE["backend"]
     if not hasattr(backend, "insert"):
         return Stream()
+    _keep_draft(id, draft)
     msgs = backend.messages(cur("dialog"))
     idx = next((i for i, m in enumerate(msgs) if m.id == id), None)
     if idx is None or msgs[idx].msg_type != "code":
@@ -4150,7 +4371,7 @@ def cell_fade(id: str, level: int = 1):
 
 
 @rt("/cell/check", methods=["post"])
-def cell_check(id: str):
+def cell_check(id: str, draft: str = None):
     """AI-check step for a faded exercise. This does NOT add any AI wiring: it
     inserts an ordinary prompt cell pre-filled with `scaffold.check_prompt(...)`
     below the exercise, then drops the learner into it so they hit the existing
@@ -4159,6 +4380,7 @@ def cell_check(id: str):
     backend = STATE["backend"]
     if not hasattr(backend, "insert"):
         return Stream()
+    _keep_draft(id, draft)
     msgs = backend.messages(cur("dialog"))
     idx = next((i for i, m in enumerate(msgs) if m.id == id), None)
     if idx is None:
@@ -4186,8 +4408,11 @@ def cell_move(ids: str = ""):
 
 def _download(body: str, fname: str, media: str):
     from starlette.responses import Response
-    return Response(body, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+    # A header is Latin-1: any other name goes in filename* (RFC 6266), with a plain stand-in.
+    plain = re.sub(r'[^ -~]|["\\\\]', "_", fname)
+    return Response(body, media_type=media, headers={
+        "Content-Disposition": f"attachment; filename=\"{plain}\"; "
+                               f"filename*=UTF-8''{quote(fname, safe='')}"})
 
 
 @rt("/export/ipynb")
@@ -4315,7 +4540,10 @@ def recall_quiz(n: int = 5):
     # A distinct session key ("recall:<dialog>") so quizzing never disturbs the
     # dialog's own resumable CLI session or its running cost tally.
     ai_text = call_claude(f"recall:{dialog}", prompt, context="", model=STATE["model"])
-    questions = recall.parse_questions(ai_text)
+    questions = [] if ai_text.startswith(("[Claude", "[claude")) else recall.parse_questions(ai_text)
+    if not questions:                        # the CLI's error text is not a question
+        set_cur("flash", f"No quiz: {ai_text.strip('[]')[:300] or 'the AI sent no questions'}")
+        return RedirectResponse("/", status_code=303)
     intro = backend.add(dialog, "## Recall quiz\n\nTry to answer each from memory, "
                                 "then Ask AI to check.", "note")
     for q in questions:
@@ -4346,7 +4574,7 @@ def _convert_paper_async(path: str, name: str | None = None, dialog: str | None 
     name = name or os.path.basename(path)
     link = {"dialog": dialog} if dialog else {}
     with _STATE_LOCK:
-        STATE["paper"] = {"name": name, "status": "converting", "source": path, **link}
+        STATE["paper"] = job = {"name": name, "status": "converting", "source": path, **link}
 
     def work():
         try:
@@ -4358,7 +4586,10 @@ def _convert_paper_async(path: str, name: str | None = None, dialog: str | None 
             new = {"name": name, "status": "ready", "md": f"Could not open: {e}",
                    "engine": "error"}
         with _STATE_LOCK:                        # daemon thread → take the lock
-            STATE["paper"] = new
+            if STATE["paper"] is job:            # else closed, or another one was opened
+                if job.get("dialog") and "source" in new:
+                    new["dialog"] = job["dialog"]
+                STATE["paper"] = new
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -4384,7 +4615,7 @@ def _convert_url_async(url: str, name: str, dialog: str | None = None):
     `dialog` re-links a reopened paper to its dialog so imports continue there."""
     link = {"dialog": dialog} if dialog else {}
     with _STATE_LOCK:
-        STATE["paper"] = {"name": name, "status": "converting", "source": url, **link}
+        STATE["paper"] = job = {"name": name, "status": "converting", "source": url, **link}
 
     def work():
         try:
@@ -4400,7 +4631,10 @@ def _convert_url_async(url: str, name: str, dialog: str | None = None):
             new = {"name": name, "status": "ready", "engine": "error",
                    "md": f"Could not open `{url}`:\n\n```\n{e}\n```"}
         with _STATE_LOCK:                        # daemon thread → take the lock
-            STATE["paper"] = new
+            if STATE["paper"] is job:            # else closed, or another one was opened
+                if job.get("dialog") and "source" in new:
+                    new["dialog"] = job["dialog"]
+                STATE["paper"] = new
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -4464,9 +4698,15 @@ def _load_paper_sources() -> dict:
         return {}
 
 
+def _may_note_paper(dialog: str) -> bool:
+    """Not for a local-only dialog when the data folder may sync: the file holds names."""
+    private = getattr(STATE["backend"], "is_private", lambda _d: False)(dialog)
+    return not private or datadir.private_root() == datadir.data_root()
+
+
 def _record_paper_source(dialog: str, p: dict) -> None:
     src = (p or {}).get("source")
-    if not (dialog and src):
+    if not (dialog and src and _may_note_paper(dialog)):
         return
     try:
         f = _paper_sources_file()
@@ -4477,6 +4717,22 @@ def _record_paper_source(dialog: str, p: dict) -> None:
         f.write_text(json.dumps(srcs, indent=1))
     except OSError as e:
         _dbg(f"could not record paper source for {dialog!r}: {e}")
+
+
+def _move_paper_source(old: str, new: str | None) -> None:
+    """The paper of a renamed dialog stays with it; a deleted dialog's is forgotten."""
+    srcs = _load_paper_sources()
+    if old not in srcs:
+        return
+    rec = srcs.pop(old)
+    if new and _may_note_paper(new):
+        srcs[new] = rec
+    try:
+        f = _paper_sources_file()
+        datadir.check_writable(f)
+        f.write_text(json.dumps(srcs, indent=1))
+    except OSError as e:
+        _dbg(f"could not move the paper source of {old!r}: {e}")
 
 
 def _paper_source_for(dialog: str) -> dict | None:
@@ -4598,7 +4854,7 @@ def _paper_dialog(backend, p: dict) -> str:
     """The dialog that the open paper's imported cells go into — a `paper/<name>`
     dialog, created on first use and remembered on the paper state."""
     dialog = p.get("dialog")
-    if not dialog:
+    if not dialog or _live_name(dialog) is None:     # or it is on the target used before
         dialog = _unique_dialog(backend, f"paper/{_safe_name(_paper_title(p))}")
         backend.messages(dialog)
         p["dialog"] = dialog

@@ -22,6 +22,7 @@ the notebook is generated and never hand-edited.
 from __future__ import annotations
 
 import json
+import re
 
 import nh3
 
@@ -34,37 +35,58 @@ from .export import _directives, slug
 # from a backup made elsewhere, so a cached output is untrusted input, not just the local
 # user's own. nh3's defaults are widened to keep DataFrame tables and SVG/
 # matplotlib plots intact.
-_HTML_TAGS = nh3.ALLOWED_TAGS | {
+# SVG names are matched after the parser has restored their capitals (clipPath, viewBox).
+_SVG_TAGS = {
+    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text",
+    "tspan", "defs", "marker", "use", "symbol", "clipPath", "linearGradient",
+    "radialGradient", "stop", "pattern", "mask",
+}
+_HTML_TAGS = nh3.ALLOWED_TAGS | _SVG_TAGS | {
     "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
-    "div", "span", "pre", "figure", "figcaption", "details", "summary", "img",
-    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
-    "text", "tspan", "defs", "marker", "use", "symbol", "clippath", "lineargradient",
-    "radialgradient", "stop", "pattern", "title",
+    "div", "span", "pre", "figure", "figcaption", "details", "summary", "img", "title",
 }
 _SVG_GEOM = {
-    "d", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-linecap",
-    "stroke-linejoin", "opacity", "fill-opacity", "stroke-opacity", "transform",
-    "points", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
-    "width", "height", "viewbox", "preserveaspectratio", "xmlns", "xmlns:xlink",
-    "offset", "stop-color", "stop-opacity", "gradientunits", "gradienttransform",
-    "text-anchor", "font-size", "font-family", "font-weight", "dominant-baseline",
+    "d", "fill", "fill-rule", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "opacity", "fill-opacity", "stroke-opacity", "transform",
+    "points", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy", "dx", "dy",
+    "width", "height", "viewBox", "preserveAspectRatio", "xmlns", "xmlns:xlink", "version",
+    "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod",
+    "patternUnits", "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits",
+    "maskContentUnits", "clip-path", "clip-rule", "mask", "overflow",
+    "refX", "refY", "markerWidth", "markerHeight", "markerUnits", "orient",
+    "marker-start", "marker-mid", "marker-end",
+    "text-anchor", "font-size", "font-family", "font-weight", "font-style",
+    "dominant-baseline", "alignment-baseline", "letter-spacing", "textLength", "lengthAdjust",
 }
 _HTML_ATTRS = {
     "*": {"class", "id", "style", "title", "colspan", "rowspan", "scope", "align"},
     "img": {"src", "alt", "width", "height"},
     "a": {"href", "title"},
+    **{t: _SVG_GEOM | {"class", "id", "style"} for t in _SVG_TAGS},
 }
-for _t in _HTML_TAGS:
-    if _t in ("svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline",
-              "polygon", "text", "tspan", "defs", "marker", "use", "symbol",
-              "clippath", "lineargradient", "radialgradient", "stop", "pattern"):
-        _HTML_ATTRS[_t] = _SVG_GEOM | {"class", "id", "style", "transform"}
+# These point at a shape or gradient of the same picture, never at another file.
+for _t in ("use", "linearGradient", "radialGradient", "pattern"):
+    _HTML_ATTRS[_t] = _HTML_ATTRS[_t] | {"href", "xlink:href"}
+
+
+def _local_refs(tag: str, attr: str, value: str) -> str | None:
+    """Drops the SVG references that lead out of the picture (a tracker, another file)."""
+    if tag in _SVG_TAGS:
+        if attr == "href" and not value.strip().startswith("#"):
+            return None
+        if attr != "style" and ("\\" in value or re.search(
+                r"url\((?!\s*[\"']?#)|(image|image-set|cross-fade|src)\(", value, re.I)):
+            return None
+    return value
 
 
 def _sanitize(html: str) -> str:
     """Allowlist-clean rich HTML/SVG for the published post (drops scripts,
     event handlers, and dangerous URLs while keeping tables/plots)."""
-    return nh3.clean(html or "", tags=_HTML_TAGS, attributes=_HTML_ATTRS)
+    # An SVG file starts with an XML declaration and a doctype: not part of a page.
+    html = re.sub(r"^\s*(<\?xml.*?\?>\s*|<!DOCTYPE[^>]*>\s*)+", "", html or "", flags=re.S | re.I)
+    return nh3.clean(html, tags=_HTML_TAGS, attributes=_HTML_ATTRS, attribute_filter=_local_refs)
 
 
 # ---- cell → nbformat mapping ------------------------------------------------

@@ -39,7 +39,9 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tarfile
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -1370,14 +1372,25 @@ def backup(dest: str | Path | None = None, with_secrets: bool = False) -> tuple[
         dest = dest / f"dandelion-backup-{stamp}.tar.gz"
     members = _members(with_secrets)
     index = json.dumps(_paper_keys(), indent=1).encode()
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
-        for p, arc in members:
-            tar.add(p, arcname=arc, recursive=False)
-        info = tarfile.TarInfo(_INDEX)
-        info.size, info.mtime = len(index), int(time.time())
-        tar.addfile(info, io.BytesIO(index))
-    return dest, len(members)
+    # built beside `dest` and renamed over it, so a failure leaves an earlier archive as it
+    # was, and an existing file's looser permissions are not kept
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    n = 0
+    try:
+        with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+            for p, arc in members:
+                try:
+                    tar.add(p, arcname=arc, recursive=False)
+                    n += 1
+                except FileNotFoundError:        # deleted or renamed by the app meanwhile
+                    print(f"warning: {p} is gone; not in the backup", file=sys.stderr)
+            info = tarfile.TarInfo(_INDEX)
+            info.size, info.mtime = len(index), int(time.time())
+            tar.addfile(info, io.BytesIO(index))
+        os.replace(tmp, dest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return dest, n
 
 
 def _target_for(name: str) -> Path | None:

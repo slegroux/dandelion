@@ -114,8 +114,8 @@ def test_two_stores_edit_different_dialogs_and_both_survive(tmp_path):
     a, b = client._load_dialogs(KEY), client._load_dialogs(KEY)    # two Macs, same start
     a["zeta"].append(Msg("a2", "note", "from A"))
     _save_dialogs(KEY, a)
-    client._DIGESTS[str(_d())] = {n: client._digest(client._dialog_body(     # B's own memory
-        n, [m.__dict__ for m in b[n]])) for n in b}
+    client._DIGESTS[str(_d())] = {n: client._digest(     # B's own memory
+        [m.__dict__ for m in b[n]]) for n in b}
     b["mid"].append(Msg("b2", "note", "from B"))
     _save_dialogs(KEY, b)
     got = _text(client._load_dialogs(KEY))

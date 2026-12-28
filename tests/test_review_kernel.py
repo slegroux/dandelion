@@ -196,7 +196,7 @@ def test_run_prompt_routes_to_openai(monkeypatch):
     assert cap["api_key"] == "sk-o"
     assert cap["model"] == kernel_server.MODEL_NAMES["codex"]
     # newer param name (reasoning-tier models reject legacy max_tokens)
-    assert cap["max_completion_tokens"] == 1500
+    assert cap["max_completion_tokens"] == kernel_server.MAX_TOKENS
     assert cap["messages"][-1] == {"role": "user", "content": "hello"}
     assert cap["messages"][0]["role"] == "system"      # context inserted first
 
