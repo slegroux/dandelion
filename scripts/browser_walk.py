@@ -523,6 +523,52 @@ def a_lost_connection_loses_no_text(pg, w):
     expect(cell(pg, 0).locator(".note-view")).to_have_text("not saved yet")
 
 
+@step
+def a_phone_shows_every_control(pg, w):
+    name = new_dialog(pg, w)
+    ctx = pg.context.browser.new_context(viewport={"width": 375, "height": 700}, has_touch=True, is_mobile=True)
+    ctx.set_default_timeout(8000)
+    ph = ctx.new_page()
+
+    def fits(where: str) -> None:
+        cut = ph.evaluate("""() => { const w = document.documentElement.clientWidth;
+            const bad = [...document.querySelectorAll('.topbar *, .composer *, .export[open] *')].filter(e => {
+                const b = e.getBoundingClientRect();
+                return b.width && b.height && (b.right > w + 1 || b.left < -1); });
+            if (document.documentElement.scrollWidth > w) bad.push(document.documentElement);
+            return bad.map(e => e.tagName + '.' + (e.getAttribute('class') || '')); }""")
+        assert not cut, f"past the edge of the screen ({where}): {cut}"
+
+    try:
+        for width in (320, 375, 430, 768):
+            ph.set_viewport_size({"width": width, "height": 700})
+            ph.goto(f"{w.base}/open?dialog={name}")
+            expect(ph.locator(".composer .send")).to_be_in_viewport(ratio=1)
+            expect(ph.locator(".target select")).to_be_in_viewport(ratio=1)
+            fits(f"{width} px")
+        ph.set_viewport_size({"width": 375, "height": 700})
+        ph.goto(f"{w.base}/open?dialog={name}")
+        for title in ("Open a source", "Export this dialog"):
+            menu = ph.locator(f"summary[title^='{title}']")
+            menu.tap()
+            fits(title)
+            menu.tap()
+        ph.locator("#tgl-side").tap()                        # the dialogs list, and back
+        expect(ph.locator(".side")).to_be_visible()
+        expect(ph.locator(".main")).to_be_hidden()
+        ph.locator("#tgl-side").tap()
+        ph.locator("#composerInput").tap()
+        fits("writing")
+        ph.locator("#modeChips .mode[data-val=note]").tap()
+        ph.locator("#composerInput").fill("from my phone")
+        ph.locator(".composer .send").tap()
+        expect(cell(ph, 0).locator(".note-view")).to_have_text("from my phone")
+        ph.goto(f"{w.base}/settings")
+        fits("settings")
+    finally:
+        ctx.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--show", action="store_true", help="open a visible browser")
