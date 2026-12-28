@@ -199,7 +199,7 @@ so it stays light; logs go to `~/Library/Logs/Dandelion/`. Re-run `just app`
 if you move the project (the path is baked into the bundle). To stop everything
 from the terminal: `just stop`.
 
-The LLM SDKs (anthropic/openai/zhipuai) are in the base install, so Ask AI works
+The LLM SDKs (anthropic/openai/zai-sdk) are in the base install, so Ask AI works
 as soon as you add a key in Settings — no extra flag needed.
 
 The bundled `kernel` target (`backend: kernel` in `targets.yaml`) runs real Python
@@ -228,6 +228,7 @@ differences:
 | Rich output | the IPython display protocol, ipywidgets | `_repr_png_`, `_repr_jpeg_`, `_repr_svg_`, `_repr_html_`, plus `_repr_audio_wav_` for sound (Dandelion's own hook) |
 | Sound | `IPython.display.Audio` (rendered as HTML) | an object whose `_repr_audio_wav_` returns a base64 WAV |
 | Magics, `!shell`, top-level `await` | yes | no |
+| Run a second cell meanwhile | queued | refused with a message; run it again once the first one ends or is stopped |
 | Stop | an interrupt signal to the main thread | a `KeyboardInterrupt` raised in the cell's thread; it lands at the next Python step, so a call blocked inside C code finishes first |
 
 What this means for your code:
@@ -290,6 +291,13 @@ Dandelion API key. Open the **⚙ Settings** page (gear, top-right) to paste API
 keys for the direct SDK providers — Anthropic (Claude) and Zhipu (GLM). Keys are stored in
 `~/.config/dandelion/secrets.json` (chmod 600, gitignored); an environment
 variable of the same name always overrides the file.
+
+The Claude models come in two groups:
+
+| In the picker | Runs on | Version |
+|---|---|---|
+| **Claude · Fable / Sonnet / Opus** | your Claude subscription, through Claude Code | the newest one your `claude` command knows; `claude update` brings newer ones (Fable 5.2, Sonnet 5.6 and Opus 5.6 need 2.1.354 or later) |
+| **Claude API · Sonnet 5.6 / Opus 5.6 / Fable 5.2** | an `ANTHROPIC_API_KEY`, billed per token | the one named; change it in `server/kernel_server.py` (`MODEL_NAMES`) |
 
 ### Which models see images
 
@@ -399,9 +407,9 @@ The notebook has a **command mode** and an **edit mode**, like Jupyter:
 | Key | Action |
 |-----|--------|
 | `Enter` | enter edit mode on the selected cell |
-| `Esc` | leave edit mode back to command mode (no edits lost) |
+| `Esc` | leave edit mode back to command mode (no edits lost); a note or an AI answer is saved |
 | `↑` / `↓` or `k` / `j` | select the previous / next cell |
-| `a` / `b` | insert a **note** cell above / below (use the ＋ menu for code / Ask AI) |
+| `a` / `b` | insert a cell of the same type above / below (the ＋ menu offers the others) |
 | `y` / `m` / `i` | convert the cell to **code** / **note** (markdown) / **Ask AI** |
 | `dd` | delete the selected cell |
 | `z` | undo the last delete |
@@ -413,6 +421,12 @@ hover toolbar also has a **⇆ menu** to change its type and a **＋ menu** to
 insert **Code / Note / Ask AI** above or below — so the shortcuts are
 discoverable. Converting a cell keeps its source text (a prompt's question
 becomes the new source) and clears any stale output.
+
+Text you are typing stays put when another cell finishes, an answer arrives or you
+pin, mute or run something else. If you leave the page with an unsaved cell, the
+browser asks first. An unsent message in the box at the bottom is there again when
+you come back to that dialog in the same tab. You can keep several dialogs open in
+several tabs: each tab acts on the dialog it shows.
 
 #### Code completion
 
@@ -566,8 +580,13 @@ per dialog, in a folder per target at `~/.config/dandelion/dialogs-<target>.d/`
 (override the directory with `DANDELION_DATA`). One file per dialog means a sync
 conflict (a pCloud "conflicted copy", two Macs) can only ever touch one dialog,
 and a save rewrites only the dialogs you changed; a conflicted copy is skipped
-with a notice and left where it is. Dialogs kept local-only live in
-`dialogs-<target>.local.d/`. A notebook saved by an older version
+with a notice and left where it is. Dialogs marked **Keep local only**, and
+the list of their names, live in `dialogs-<target>.local.d/` and
+`dialogs-<target>.private` in the same place. If you choose another data folder,
+which may sync, they stay out of it, in `private-dialogs/` under
+`~/.config/dandelion` on that Mac only; ones an older version left in the folder
+are moved out the first time Dandelion opens it there, and `just backup` includes
+them either way. A notebook saved by an older version
 (`dialogs-<target>.json`) is imported the first time it is opened and kept as
 `dialogs-<target>.json.pre-split`. To go back to an older Dandelion, stop the
 app and run `dandelion store --to-single`, which writes `dialogs-<target>.json`

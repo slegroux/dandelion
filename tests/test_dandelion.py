@@ -60,7 +60,7 @@ def test_models_and_default():
         "claude-sonnet-xhigh", "claude-sonnet-max",
         "claude-opus-low", "claude-opus-medium", "claude-opus-high",
         "claude-opus-xhigh", "claude-opus-max",
-        "claude", "glm"]
+        "claude", "claude-api-opus", "claude-api-fable", "glm"]
     assert targets.default_model() == "codex-gpt-5.5-high"
 
 
@@ -313,7 +313,7 @@ def test_model_label_resolves_id_to_friendly_name():
     import dandelion.app as app
     assert app._model_label("codex-gpt-5.5-high") == "Codex · GPT-5.5 high"
     assert app._model_label("claude-opus-high") == "Claude · Opus high"
-    assert app._model_label("claude") == "Claude API"
+    assert app._model_label("claude") == "Claude API · Sonnet 5.6"
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
         assert app._model_label(None) == "Codex · GPT-5.5 high"  # model-less -> default label
     assert app._model_label("nope") == "nope"            # unknown id passes through
@@ -811,7 +811,7 @@ def test_claude_cli_fresh_session_sends_full_context(monkeypatch):
     assert cmd[cmd.index("--setting-sources") + 1] == "project"
     assert cc.CLI_SESSIONS["cli/d1"] == {
         "id": "sid-1", "sent": "<code>x=1</code>", "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "what is x?"}
 
 
 def test_claude_cli_appended_cells_resume_with_only_the_delta(monkeypatch):
@@ -847,7 +847,7 @@ def test_claude_cli_edit_above_starts_a_fresh_session(monkeypatch):
     assert "--session-id" in cmd and "--resume" not in cmd      # reset, not resumed
     assert cc.CLI_SESSIONS["cli/d3"] == {
         "id": "sid-new", "sent": edited, "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "q"}
 
 
 # ---- AI modes (learning / concise / standard personas) ---------------------
@@ -1189,7 +1189,7 @@ def test_codex_cli_records_session_after_success(monkeypatch):
     assert "resume" not in cmd
     assert cx.CODEX_SESSIONS["codex/s1"] == {
         "id": "thread-1", "sent": "<code>x=1</code>", "mode": "concise",
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1, "asked": "q"}
 
 
 def test_codex_cli_appended_cells_resume_with_delta(monkeypatch):
@@ -1331,7 +1331,7 @@ def test_claude_cli_stream_yields_deltas_and_records_session(monkeypatch):
     assert "stream-json" in cmd and "--session-id" in cmd   # streaming, fresh session
     assert cc.CLI_SESSIONS["cli/s1"] == {
         "id": "sid-s1", "sent": "<code>x=1</code>", "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "hi?"}
 
 
 def test_claude_cli_stream_resumes_on_append(monkeypatch):
@@ -1570,6 +1570,7 @@ def test_stream_path_resolves_injection_before_reaching_ai(monkeypatch):
         return iter(())                                    # no tokens
     monkeypatch.setattr(app, "stream_claude", fake_stream)
     monkeypatch.setitem(app.STATE, "backend", b)
+    app._set_pending_stream("inj/stream", m.id)
 
     resp = app.stream_answer("inj/stream", m.id)
     async def drain():
@@ -1928,7 +1929,8 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))
     from dandelion.client import _load_dialogs, _save_dialogs, Msg
 
-    (tmp_path / "dialogs-kernel.private").write_text("paper/private-ap\n")
+    from dandelion.client import _dir_path, _write_private_dialogs
+    _write_private_dialogs("kernel", {"paper/private-ap"})
     _save_dialogs("kernel", {
         "paper/private-ap": [Msg("m1", "note", "private")],
         "paper/public": [Msg("m2", "note", "public")],
@@ -1936,7 +1938,7 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
 
     from dandelion.client import _read_dir
     assert list(_read_dir(tmp_path / "dialogs-kernel.d")) == ["paper/public"]
-    assert list(_read_dir(tmp_path / "dialogs-kernel.local.d")) == ["paper/private-ap"]
+    assert list(_read_dir(_dir_path("kernel", True))) == ["paper/private-ap"]
     loaded = _load_dialogs("kernel")
     assert loaded["paper/private-ap"][0].content == "private"
     assert loaded["paper/public"][0].content == "public"
@@ -3397,13 +3399,14 @@ def test_complete_code_never_raises_on_bad_input():
     assert isinstance(complete_code("cmpl/empty", "", 1, 0), list)   # no crash
 
 
-def test_complete_route_forwards_to_backend():
+def test_complete_route_forwards_to_backend(monkeypatch):
     import dandelion.app as app
     from starlette.testclient import TestClient
     class FakeKernel:
         def complete(self, dialog, code, line, col):
             return [{"name": "arange", "type": "function"}]
-    app.STATE["backend"] = FakeKernel(); app.STATE["dialog"] = "d"
+    monkeypatch.setitem(app.STATE, "backend", FakeKernel())    # put back afterwards
+    monkeypatch.setitem(app.STATE, "dialog", "d")
     r = TestClient(app.app).post("/complete", data={"code": "np.ar", "line": 1, "col": 5})
     assert r.json()["completions"][0]["name"] == "arange"
 

@@ -171,6 +171,14 @@ just lint
 just dev      # kernel + UI in the foreground; Ctrl+C stops both
 ```
 
+`scripts/browser_walk.py` presses the buttons in a real browser, against its own
+temporary data and a stand-in AI; CI runs it on every push.
+
+To release, run `just bump 0.2.0`, merge that change, then `just release`. It tags
+`main`, and GitHub runs the tests and publishes the
+[release](https://github.com/slegroux/dandelion/releases). The notes list the merged
+pull requests, grouped by their `enhancement`, `bug` or `documentation` label.
+
 | Path | What it is |
 |---|---|
 | `dandelion/app.py` | The FastHTML UI: server-side rendering, htmx swaps |

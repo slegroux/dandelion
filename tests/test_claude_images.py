@@ -32,7 +32,8 @@ def cli(monkeypatch):
         lines = [{"type": "system"},
                  {"type": "result", "session_id": "sid-i", "is_error": False, "result": "ok"}]
         return SimpleNamespace(returncode=0, stderr="",
-                               stdout="\n".join(json.dumps(x) for x in lines))
+                               # one object, or stream-json lines for an image turn
+                               stdout="\n".join(json.dumps(x) for x in lines[0 if stdin else 1:]))
     monkeypatch.setattr(cc, "_run_cli", run)
     return runs
 
@@ -75,12 +76,17 @@ def test_image_turn_is_stream_json_on_stdin(cli):
     assert cc.CLI_SESSIONS["img/a"]["sent_images"] == [("c0", imgs[0]["hash"])]
 
 
+def _asked(q):
+    """The question's cell and its answer, as the next question's context has them."""
+    return f'\n<prompt n="9" id="p">\n{q}\n<answer>\na\n</answer>\n</prompt>'
+
+
 def test_resume_sends_only_new_images_and_muted_image_restarts(cli):
     cc.CLI_SESSIONS.pop("img/b", None)
     c0, c1 = _cell(0, [_img("aa")]), _cell(1, [_img("bb")])
     ctx = "<code>x0</code>"
     cc.call("img/b", "q1", ctx, images=collect_images([c0])[0])
-    ctx2 = ctx + "\n<code>x1</code>"
+    ctx2 = ctx + _asked("q1") + "\n<code>x1</code>"
     cc.call("img/b", "q2", ctx2, images=collect_images([c0, c1])[0])
     cmd = cli[-1]["cmd"]
     assert "--resume" in cmd
@@ -98,7 +104,7 @@ def test_resume_with_nothing_new_keeps_the_positional_path(cli):
     cc.CLI_SESSIONS.pop("img/c", None)
     imgs = collect_images([_cell(0, [_img()])])[0]
     cc.call("img/c", "q1", "<code>x0</code>", images=imgs)
-    cc.call("img/c", "q2", "<code>x0</code>\n<code>y</code>", images=imgs)
+    cc.call("img/c", "q2", "<code>x0</code>" + _asked("q1") + "\n<code>y</code>", images=imgs)
     cmd = cli[-1]["cmd"]
     assert "--resume" in cmd and "--input-format" not in cmd
     assert cli[-1]["stdin"] is None and "y" in cmd[-1]
@@ -226,11 +232,12 @@ def test_notes_are_sent_only_when_the_image_set_changes(cli):
     cc.CLI_SESSIONS.pop("img/n", None)
     imgs = collect_images([_cell(0, [_img()])])[0]
     cc.call("img/n", "q1", "<code>x0</code>", images=imgs, image_notes=["NOTE"])
-    cc.call("img/n", "q2", "<code>x0</code>\n<code>y</code>", images=imgs,
+    cc.call("img/n", "q2", "<code>x0</code>" + _asked("q1") + "\n<code>y</code>", images=imgs,
             image_notes=["NOTE"])
     assert "NOTE" in _blocks(cli[0])[0]["text"]          # sent with the image set
     assert "NOTE" not in cli[-1]["cmd"][-1]              # not repeated
-    cc.call("img/n", "q3", "<code>x0</code>\n<code>y</code>", images=imgs,
+    cc.call("img/n", "q3", "<code>x0</code>" + _asked("q1") + "\n<code>y</code>"
+            + _asked("q2"), images=imgs,
             image_notes=["OTHER"])                       # a new note is said even with no new image
     assert "OTHER" in cli[-1]["cmd"][-1]
 

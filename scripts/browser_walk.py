@@ -1,0 +1,517 @@
+"""Walk Dandelion's main flows in a real browser, pressing the buttons.
+
+    uv run --with playwright --with matplotlib --with pandas --with jedi \\
+        python scripts/browser_walk.py [--show]
+
+It starts its own kernel and UI on free ports, with their data in a temporary folder and
+a stand-in `claude` command, so it touches no notebook of yours and makes no AI call.
+Prints one line per step; exits 1 if a step failed. CI runs it (.github/workflows/ci.yml).
+Needs a Chromium: `uvx playwright install chromium`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.request
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Answers like `claude -p --output-format stream-json`: the question back, in pieces.
+FAKE_CLAUDE = r'''#!{python}
+import json, sys, time
+if "auth" in sys.argv:
+    print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}})); sys.exit()
+q = sys.stdin.read() if "--input-format" in sys.argv else sys.argv[-1]
+out = lambda **k: print(json.dumps(k), flush=True)
+if "FAIL" in q:
+    print("not signed in", file=sys.stderr); sys.exit(1)
+text = "You asked something. **Answer** with code:\n\n```python\nanswer = 42\n```\n"
+if "stream-json" in sys.argv:
+    out(type="stream_event", event={{"type": "content_block_start", "content_block": {{"type": "text"}}}})
+    for w in text.split(" "):
+        out(type="stream_event", event={{"type": "content_block_delta", "delta": {{"type": "text_delta", "text": w + " "}}}})
+        time.sleep(0.15)
+out(type="result", session_id="fake", is_error=False, result=text, total_cost_usd=0.01, usage={{}})
+'''
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Servers:
+    def __init__(self, tmp: Path):
+        self.kport, self.port = free_port(), free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        (tmp / "bin").mkdir()
+        fake = tmp / "bin" / "claude"
+        fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
+        fake.chmod(0o755)
+        cfg = (ROOT / "targets.yaml").read_text().replace("localhost:5055", f"127.0.0.1:{self.kport}")
+        cfg = re.sub(r"^default_model: \S+", "default_model: claude-opus-high", cfg, flags=re.M)
+        (tmp / "targets.yaml").write_text(cfg)
+        self.env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")} | {
+            "HOME": str(tmp / "home"), "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "DANDELION_DATA": str(tmp / "data"), "DANDELION_PAPERS": str(tmp / "papers"),
+            "DANDELION_SECRETS": str(tmp / "secrets.json"), "DANDELION_TOOLS": str(tmp / "tools.json"),
+            "DANDELION_CONFIG": str(tmp / "targets.yaml"), "DANDELION_TARGET": "kernel",
+            "DANDELION_PORT": str(self.port), "DANDELION_NBDEV_SCAFFOLD": "0",
+            "MPLCONFIGDIR": str(tmp / "mpl")}
+        for d in ("home", "data", "papers"):
+            (tmp / d).mkdir()
+        (tmp / "data" / ".dandelion-store").touch()          # "yes, this empty folder is it"
+        self.tmp = tmp
+        self.procs = {}
+        self.start("kernel", "server.kernel_server", "--port", str(self.kport))
+        self.wait(f"http://127.0.0.1:{self.kport}/test_route")
+        self.start("ui", "dandelion.cli", "serve")
+        self.wait(f"{self.base}/")
+
+    def start(self, name: str, *args: str) -> None:
+        log = open(self.tmp / f"{name}.log", "ab")
+        self.procs[name] = subprocess.Popen([sys.executable, "-m", *args], cwd=ROOT, env=self.env,
+                                            stdout=log, stderr=log)
+
+    def wait(self, url: str) -> None:
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            try:
+                urllib.request.urlopen(url, timeout=2).read()
+                return
+            except OSError:
+                time.sleep(0.2)
+        raise SystemExit(f"{url} did not come up:\n" + "\n".join(
+            p.read_text()[-2000:] for p in self.tmp.glob("*.log")))
+
+    def stop(self, *names: str) -> None:
+        for n in names or list(self.procs):
+            p = self.procs.pop(n)
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+
+
+STEPS = []
+
+
+def step(f):
+    STEPS.append(f)
+    return f
+
+
+# ---- helpers ------------------------------------------------------------------
+def dialog_of(pg) -> str:
+    return pg.locator("#stream").get_attribute("data-dialog")
+
+
+def new_dialog(pg, w) -> str:
+    pg.goto(f"{w.base}/new")
+    return dialog_of(pg)
+
+
+def send(pg, text: str, mode: str) -> None:
+    pg.locator(f"#modeChips .mode[data-val={mode}]").click()
+    n = pg.locator("#stream .row").count()
+    if mode == "code":
+        pg.locator(".composer .CodeMirror").click()
+        pg.evaluate("t => window.composerCM.setValue(t)", text)
+    else:
+        pg.locator("#composerInput").fill(text)
+    pg.keyboard.press("Shift+Enter")
+    expect(pg.locator("#stream .row:not(#pending-spinner)")).to_have_count(n + 1)
+
+
+def cell(pg, n: int):
+    """The n-th cell (from 0; -1 = last), by its id, so it survives re-renders."""
+    rows = pg.locator("#stream .row")
+    n = rows.count() + n if n < 0 else n
+    return pg.locator("#" + rows.nth(n).get_attribute("id"))
+
+
+def press(row, name: str) -> None:
+    row.hover()
+    row.locator(".cell-actions").get_by_role("button", name=name, exact=True).first.click()
+
+
+# ---- steps --------------------------------------------------------------------
+@step
+def code_runs_and_shows_output(pg, w):
+    new_dialog(pg, w)
+    send(pg, "x = 6\nprint('hello')\nx * 7", "code")
+    expect(cell(pg, 0).locator(".out")).to_have_text(re.compile(r"hello\s+42"))
+    send(pg, "x + 1", "code")                                # the variables stay
+    expect(cell(pg, 1).locator(".out")).to_have_text("7")
+    send(pg, "1/0", "code")
+    expect(cell(pg, 2).locator(".out")).to_contain_text("ZeroDivisionError")
+
+
+@step
+def a_plot_and_a_table_show(pg, w):
+    new_dialog(pg, w)
+    send(pg, "import matplotlib.pyplot as plt\nplt.plot([1, 3, 2]);", "code")
+    expect(cell(pg, 0).locator("img.cell-img")).to_be_visible(timeout=30000)
+    send(pg, "import pandas as pd\npd.DataFrame({'a': [1, 2]})", "code")
+    expect(cell(pg, 1).locator(".cell-html table")).to_be_visible(timeout=30000)
+
+
+@step
+def output_streams_and_stop_stops(pg, w):
+    new_dialog(pg, w)
+    send(pg, "import time\nfor i in range(1000):\n    print('tick', i, flush=True)\n    time.sleep(0.1)", "code")
+    live = cell(pg, 0).locator(".exec-live")
+    expect(live.locator("pre.out")).to_contain_text("tick 3")
+    live.get_by_role("button", name="Stop").click()
+    expect(live).to_have_count(0)
+    expect(cell(pg, 0).locator(".out")).to_contain_text("KeyboardInterrupt")
+
+
+@step
+def notes_render_and_esc_saves(pg, w):
+    new_dialog(pg, w)
+    send(pg, "# Title\n\nEuler: $e^{i\\pi}$", "note")
+    expect(cell(pg, 0).locator("h1")).to_have_text("Title")
+    expect(cell(pg, 0).locator(".katex").first).to_be_visible()
+    cell(pg, 0).locator("h1").click()
+    ta = cell(pg, 0).locator("textarea")
+    expect(ta).to_be_focused()
+    ta.press("End")
+    ta.fill("# Changed")
+    ta.press("Escape")
+    expect(cell(pg, 0).locator("h1")).to_have_text("Changed")
+
+
+@step
+def the_ai_answers_and_its_code_becomes_a_cell(pg, w):
+    new_dialog(pg, w)
+    send(pg, "Why?", "prompt")
+    expect(cell(pg, 0).locator(".answer strong")).to_have_text("Answer")
+    expect(cell(pg, 0).locator(".answer .streaming")).to_have_count(0)
+    pg.reload()
+    expect(cell(pg, 0).locator(".answer")).to_contain_text("answer = 42")      # it was saved
+    press(cell(pg, 0), "Split to code")
+    expect(pg.locator("#stream .row.code")).to_have_count(1)
+    send(pg, "FAIL please", "prompt")
+    expect(cell(pg, -1).locator(".answer")).to_contain_text("not signed in")
+
+
+@step
+def an_open_editor_survives_a_run_that_ends(pg, w):
+    new_dialog(pg, w)
+    send(pg, "first note", "note")
+    send(pg, "y = 1", "code")
+    send(pg, "import time; time.sleep(1.5); print('done')", "code")
+    cell(pg, 0).locator(".clickedit").click()
+    ta = cell(pg, 0).locator("textarea")
+    ta.fill("typed while it runs")
+    ta.press("ArrowLeft")
+    expect(cell(pg, 2).locator(".exec-live")).to_have_count(0)                  # the page was swapped
+    expect(cell(pg, 2).locator(".out")).to_have_text("done")
+    expect(ta).to_have_value("typed while it runs")
+    expect(ta).to_be_focused()
+    pg.keyboard.type("N")                                    # the cursor is where it was
+    expect(ta).to_have_value("typed while it runNs")
+    press(cell(pg, 1), "Pin")
+    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    expect(ta).to_have_value("typed while it runNs")
+    press(cell(pg, 0), "Save")
+    expect(cell(pg, 0).locator(".note-view")).to_have_text("typed while it runNs")
+
+
+@step
+def an_open_code_editor_survives_too(pg, w):
+    new_dialog(pg, w)
+    send(pg, "a = 1", "code")
+    send(pg, "b = 1", "code")
+    cell(pg, 0).locator(".clickedit").click()
+    expect(cell(pg, 0).locator(".CodeMirror-focused")).to_have_count(1)
+    pg.keyboard.type(" + 41; print(a)")
+    press(cell(pg, 1), "Pin")
+    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    expect(cell(pg, 0).locator(".CodeMirror")).to_have_count(1)
+    expect(cell(pg, 0).locator(".CodeMirror-code")).to_contain_text("a = 1 + 41; print(a)")
+    cell(pg, 0).locator(".CodeMirror").click()
+    pg.keyboard.press("Shift+Enter")
+    expect(cell(pg, 0).locator(".out")).to_have_text("42")
+    # converting a cell takes what is typed in it
+    cell(pg, 1).locator(".clickedit").click()
+    expect(cell(pg, 1).locator(".CodeMirror-focused")).to_have_count(1)
+    pg.keyboard.type("  # more")
+    row = cell(pg, 1)
+    row.locator("summary[title^='Change cell type']").click()
+    row.locator(".type-menu").get_by_role("button", name="Note", exact=True).click()
+    expect(cell(pg, 1).locator("textarea.cell-edit:not(.code-edit)")).to_have_value("b = 1  # more")
+
+
+@step
+def an_edited_answer_survives(pg, w):
+    new_dialog(pg, w)
+    send(pg, "Why?", "prompt")
+    send(pg, "z = 1", "code")
+    expect(cell(pg, 0).locator(".answer .clickedit")).to_have_count(1)
+    cell(pg, 0).locator(".answer .clickedit").click()
+    ta = cell(pg, 0).locator(".answer textarea")
+    ta.fill("my own answer")
+    press(cell(pg, 1), "Pin")
+    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    expect(ta).to_have_value("my own answer")
+    ta.press("Escape")
+    expect(cell(pg, 0).locator(".answer .bubble")).to_have_text("my own answer")
+    cell(pg, 0).locator(".answer .clickedit").click()
+    cell(pg, 0).locator(".answer textarea").fill("```python\nmine = 1\n```")
+    press(cell(pg, 0), "Split to code")                      # works on what is typed
+    expect(pg.locator("#stream .row")).to_have_count(3)
+    expect(cell(pg, 1)).to_contain_text("mine = 1")
+
+
+@step
+def leaving_with_unsaved_text_asks_first(pg, w):
+    new_dialog(pg, w)
+    send(pg, "note", "note")
+    cell(pg, 0).locator(".clickedit").click()
+    cell(pg, 0).locator("textarea").press_sequentially(" more")
+    asked = []
+    pg.once("dialog", lambda d: (asked.append(d.type), d.dismiss()))
+    pg.locator(".top-brand").click(no_wait_after=True)
+    pg.wait_for_timeout(300)
+    assert asked == ["beforeunload"], asked
+    expect(cell(pg, 0).locator("textarea")).to_have_value("note more")
+    press(cell(pg, 0), "Save")
+    expect(cell(pg, 0).locator("textarea")).to_have_count(0)
+    # an unsent message waits in the box
+    name = dialog_of(pg)
+    pg.locator("#modeChips .mode[data-val=prompt]").click()
+    pg.locator("#composerInput").fill("half a question")
+    new_dialog(pg, w)
+    expect(pg.locator("#composerInput")).to_have_value("")
+    pg.goto(f"{w.base}/open?dialog={name}")
+    expect(pg.locator("#composerInput")).to_have_value("half a question")
+    pg.locator("#composerInput").fill("")
+
+
+@step
+def a_long_run_does_not_freeze_the_page(pg, w):
+    new_dialog(pg, w)
+    send(pg, "aside", "note")
+    send(pg, "import time\nfor i in range(400): time.sleep(0.05)", "code")
+    for i in range(8):                                       # each re-render reconnects the stream
+        press(cell(pg, 0), "Pinned" if i % 2 else "Pin")
+        expect(cell(pg, 0).get_by_role("button", name="Pin" if i % 2 else "Pinned", exact=True)).to_have_count(1)
+    assert pg.evaluate("() => window.__streams.length") == 1
+    t = time.monotonic()
+    pg.evaluate("() => fetch('/lease/status').then(r => r.text())")
+    assert time.monotonic() - t < 2, "a request waited for the running cell"
+    send(pg, "1", "code")                                    # one run at a time, and it says so
+    expect(pg.locator("#flash")).to_contain_text("still running")
+    cell(pg, 1).get_by_role("button", name="Stop").click()
+    expect(pg.locator(".exec-live")).to_have_count(0)
+
+
+@step
+def each_tab_acts_on_its_own_dialog(pg, w):
+    a = new_dialog(pg, w)
+    send(pg, "in a", "note")
+    other = pg.context.new_page()
+    b = new_dialog(other, w)
+    assert a != b
+    send(other, "in b", "note")
+    send(pg, "a again", "note")
+    assert dialog_of(pg) == a
+    pg.reload()
+    assert dialog_of(pg) == a and pg.locator("#stream .row").count() == 2
+    other.reload()
+    assert dialog_of(other) == b and other.locator("#stream .row").count() == 1
+    # renamed in one tab, still written to from the other
+    title = other.locator(".title-edit")
+    title.click()
+    title.blur()                                             # unchanged: nothing happens
+    title.fill("walk/renamed")
+    title.press("Enter")
+    expect(other.locator("#stream")).to_have_attribute("data-dialog", "walk/renamed")
+    other.close()
+
+
+@step
+def reloading_a_new_dialog_does_not_make_another(pg, w):
+    new_dialog(pg, w)
+    n = pg.locator(".tree-root .conv-row").count()
+    pg.reload()
+    pg.reload()
+    assert pg.locator(".tree-root .conv-row").count() == n
+
+
+@step
+def copy_menu_insert_delete_undo(pg, w):
+    target = new_dialog(pg, w)
+    send(pg, "target", "note")
+    new_dialog(pg, w)
+    send(pg, "copy me", "note")
+    row = cell(pg, 0)
+    row.hover()
+    row.locator("summary[title^='Copy this cell']").click()
+    row.locator(".copy-menu").get_by_role("button", name=target, exact=True).click()
+    expect(pg.locator("#flash")).to_contain_text("Copied")
+    cell(pg, 0).locator(".who .tag").click()                 # select it, then the shortcuts
+    pg.keyboard.press("b")
+    expect(pg.locator("#stream .row")).to_have_count(2)
+    pg.keyboard.press("Escape")
+    cell(pg, 0).locator(".who .tag").click()
+    pg.keyboard.press("d")
+    pg.keyboard.press("d")
+    expect(pg.locator("#stream .row")).to_have_count(1)
+    pg.keyboard.press("z")
+    expect(pg.locator("#stream .row")).to_have_count(2)
+    expect(cell(pg, 0)).to_contain_text("copy me")
+    pg.goto(f"{w.base}/open?dialog={target}")
+    expect(cell(pg, 1)).to_contain_text("copy me")
+
+
+@step
+def restart_clears_the_variables(pg, w):
+    new_dialog(pg, w)
+    send(pg, "q = 1", "code")
+    pg.once("dialog", lambda d: d.accept())
+    pg.locator("button[title^='Restart the kernel']").click()
+    expect(pg.locator("#flash")).to_contain_text("restarted")
+    send(pg, "'q' in globals()", "code")
+    expect(cell(pg, 1).locator(".out")).to_have_text("False")
+    pg.locator("button[title^='Run all']").click()
+    expect(cell(pg, 1).locator(".out")).to_have_text("True")
+
+
+@step
+def exports_download(pg, w):
+    new_dialog(pg, w)
+    send(pg, "#| export\ndef f(): return 1", "code")
+    title = pg.locator(".title-edit")
+    title.fill("walk/学习 🚀")
+    title.press("Enter")
+    expect(pg.locator("#stream")).to_have_attribute("data-dialog", "walk/学习 🚀")
+    for label, end in (("Jupyter notebook", ".ipynb"), ("Markdown", ".md"), ("Python package", ".zip")):
+        pg.locator("summary[title='Export this dialog']").click()
+        with pg.expect_download() as d:
+            pg.locator(".export-menu").get_by_role("link", name=label).click()
+        assert d.value.suggested_filename.endswith(end), d.value.suggested_filename
+        assert Path(d.value.path()).stat().st_size > 20
+        pg.reload()
+    pg.locator("summary[title='Export this dialog']").click()
+    pg.get_by_role("link", name="Recall / Quiz me").click()
+    expect(pg.locator("#stream")).to_contain_text("Recall quiz")
+
+
+@step
+def settings_and_libraries(pg, w):
+    new_dialog(pg, w)
+    send(pg, "#| export walk:core\ndef g(): return 2", "code")
+    pg.goto(f"{w.base}/settings")
+    expect(pg.get_by_text("Claude subscription")).to_be_visible()
+    labels = pg.locator("select[name=default_model] option").all_text_contents()
+    assert "Claude API · Opus 5.6" in labels and "Claude API · Fable 5.2" in labels, labels
+    pg.get_by_role("button", name=re.compile("^Save")).first.click()
+    expect(pg.locator(".saved").first).to_be_visible()
+    pg.goto(f"{w.base}/libraries")
+    pg.locator("form[action='/library/add'] input[name=name]").fill("walk")
+    pg.locator("form[action='/library/add'] input[name=path]").fill(str(w.tmp / "lib"))
+    pg.locator("form[action='/library/add'] button").click()
+    pg.locator("form[action='/library/build'] button").first.click()
+    assert "def g()" in json.dumps(json.loads((w.tmp / "lib/nbs/core.ipynb").read_text()))
+
+
+@step
+def duplicate_and_delete_a_dialog(pg, w):
+    name = new_dialog(pg, w)
+    send(pg, "keep", "note")
+    row = pg.locator(f".tree-root .conv-row[data-dialog='{name}']")
+    row.hover()
+    row.locator(".conv-actions summary, .conv-actions .conv-dots").first.click()
+    row.locator("form[action='/dialog/duplicate'] button").click()
+    expect(pg.locator("#stream")).to_have_attribute("data-dialog", f"{name} copy")
+    row = pg.locator(f".tree-root .conv-row[data-dialog='{name} copy']")
+    row.hover()
+    row.locator(".conv-actions summary, .conv-actions .conv-dots").first.click()
+    pg.on("dialog", lambda d: d.accept())
+    row.locator(".conv-del").click()
+    expect(pg.locator(f".tree-root .conv-row[data-dialog='{name} copy']")).to_have_count(0)
+
+
+@step
+def a_lost_connection_loses_no_text(pg, w):
+    name = new_dialog(pg, w)
+    send(pg, "saved", "note")
+    cell(pg, 0).locator(".clickedit").click()
+    cell(pg, 0).locator("textarea").fill("not saved yet")
+    w.stop("ui")
+    press(cell(pg, 0), "Save")
+    expect(pg.locator("#toast")).to_contain_text("not answering")
+    expect(cell(pg, 0).locator("textarea")).to_have_value("not saved yet")
+    pg.locator("#modeChips .mode[data-val=prompt]").click()
+    pg.locator("#composerInput").fill("my question")
+    pg.keyboard.press("Shift+Enter")
+    expect(pg.locator("#composerInput")).to_have_value("my question")
+    expect(pg.locator("#pending-spinner")).to_have_count(0)
+    w.start("ui", "dandelion.cli", "serve")
+    w.wait(f"{w.base}/")
+    press(cell(pg, 0), "Save")                               # and it goes on where it was
+    expect(cell(pg, 0).locator(".note-view")).to_have_text("not saved yet")
+    pg.locator("#composerInput").fill("")
+    pg.goto(f"{w.base}/open?dialog={name}")
+    expect(cell(pg, 0).locator(".note-view")).to_have_text("not saved yet")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--show", action="store_true", help="open a visible browser")
+    ap.add_argument("--chrome", help="path of a Chromium or Chrome to use instead of playwright's own")
+    ap.add_argument("only", nargs="*", help="step names (default: all)")
+    a = ap.parse_args()
+    failed = []
+    with tempfile.TemporaryDirectory(prefix="dandelion-walk-") as tmp, sync_playwright() as p:
+        browser = p.chromium.launch(headless=not a.show, executable_path=a.chrome)
+        w = Servers(Path(tmp))
+        try:
+            for f in STEPS:
+                if a.only and f.__name__ not in a.only:
+                    continue
+                ctx = browser.new_context(viewport={"width": 1400, "height": 900}, accept_downloads=True)
+                ctx.set_default_timeout(8000)
+                pg, errors = ctx.new_page(), []
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                t = time.monotonic()
+                try:
+                    f(pg, w)
+                    assert not errors, f"JavaScript errors: {errors}"
+                    print(f"ok    {f.__name__}  ({time.monotonic() - t:.1f} s)", flush=True)
+                except Exception:  # noqa: BLE001 — report it and walk on
+                    failed.append(f.__name__)
+                    print(f"FAIL  {f.__name__}\n{traceback.format_exc()[-1800:]}\n{errors}", flush=True)
+                    if os.environ.get("WALK_SHOTS"):
+                        pg.screenshot(path=f"{os.environ['WALK_SHOTS']}/{f.__name__}.png")
+                    if "ui" not in w.procs:
+                        w.start("ui", "dandelion.cli", "serve")
+                        w.wait(f"{w.base}/")
+                ctx.close()
+        finally:
+            browser.close()
+            w.stop()
+    print(f"{len(failed)} failed: {', '.join(failed)}" if failed else "All steps passed.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    expect.set_options(timeout=8000)
+    sys.exit(main())

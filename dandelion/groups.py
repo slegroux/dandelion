@@ -8,6 +8,11 @@ records arrangement; losing it loses nothing but the order.
 
 Children of a group are keyed `f:<segment>` for a sub-group and `d:<segment>`
 for a dialog, so a group and a dialog that share a name never collide.
+
+When the data root is a folder that may sync, the names of local-only dialogs (and
+of groups holding nothing else) are left out of groups.json. The whole arrangement
+is then in groups.local.json in private_root(), used for as long as groups.json is
+the one saved with it: an order set on another machine wins.
 """
 from __future__ import annotations
 
@@ -16,7 +21,8 @@ import os
 import threading
 from pathlib import Path
 
-from .datadir import StoreRefused, check_writable, data_root, make_dirs
+from .datadir import (StoreRefused, check_writable, data_root, make_dirs, note_private_root,
+                      private_root)
 
 
 # One lock for read-modify-write: the sidebar can send several updates at once.
@@ -27,16 +33,48 @@ def _path() -> Path:
     return data_root() / "groups.json"
 
 
+def _local_path() -> Path:
+    return private_root() / "groups.local.json"
+
+
+# () -> (names of local-only dialogs, names of the others); set by the app
+dialog_names = lambda: (set(), set())  # noqa: E731
+
+
+def _shareable(layout: dict) -> dict:
+    """`layout` without the names of local-only dialogs and of groups that hold nothing
+    else. A group nobody can vouch for (another target's) goes if a local-only name is in it."""
+    private, public = dialog_names()
+
+    def under(names):
+        return {"/".join(p[:i]) for n in names for p in [[s for s in n.split("/") if s]]
+                for i in range(1, len(p))}
+    groups = under(private) - under(public)
+    leaves = {"/".join(s for s in n.split("/") if s) for n in private - public}
+
+    def ok(parent, key):
+        path = f"{parent}/{key[2:]}" if parent else key[2:]
+        return path not in (groups if key[:2] == "f:" else leaves)
+    return {"order": {p: [k for k in keys if ok(p, k)] for p, keys in layout["order"].items()
+                      if p not in groups},
+            "expanded": [g for g in layout["expanded"] if g not in groups]}
+
+
+def _read(p: Path) -> dict:
+    try:
+        raw = json.loads(p.read_text())
+    except (OSError, ValueError):
+        raw = {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def load() -> dict:
     """{"order": {parent_path: [key, ...]}, "expanded": [group_path, ...]}.
     A missing or damaged file reads as empty: alphabetical, everything folded.
     (An older "collapsed" list is ignored: folded is now the default.)"""
-    try:
-        raw = json.loads(_path().read_text())
-    except (OSError, ValueError):
-        raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
+    raw, mine = _read(_path()), _read(_local_path())
+    if mine and mine.get("shared") == raw and isinstance(mine.get("all"), dict):
+        raw = mine["all"]
     order = raw.get("order") if isinstance(raw.get("order"), dict) else {}
     expanded = raw.get("expanded") if isinstance(raw.get("expanded"), list) else []
     return {
@@ -52,10 +90,32 @@ def save(layout: dict) -> None:
             check_writable(p)
         except StoreRefused:
             return                                   # unmarked folder: the banner says so
+        shared = layout if private_root() == data_root() else _shareable(layout)
+        if shared != layout:
+            make_dirs(_local_path().parent)
+            note_private_root()
+            _write(_local_path(), {"shared": shared, "all": layout})
+        else:
+            _local_path().unlink(missing_ok=True)
         make_dirs(p.parent)
-        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(layout, indent=2))
-        tmp.replace(p)                               # atomic, like the dialog store
+        _write(p, shared)
+
+
+def _write(p: Path, value: dict) -> None:
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(value, indent=2))
+    tmp.replace(p)                                   # atomic, like the dialog store
+
+
+def refresh() -> None:
+    """Which dialogs are local-only may have changed: save the arrangement again if
+    groups.json still names one."""
+    with _LOCK:
+        if private_root() == data_root() or not _path().exists():
+            return
+        layout = load()
+        if _shareable(layout) != _read(_path()):
+            save(layout)
 
 
 def set_order(parent: str, keys: list[str]) -> None:

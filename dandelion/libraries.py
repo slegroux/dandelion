@@ -34,15 +34,13 @@ def load() -> list[dict]:
 
 
 def save(libs: list[dict]) -> None:
+    """Raises OSError when it can't be written: the page must not say "Saved"."""
     p = _path()
-    try:
-        check_writable(p)
-        make_dirs(p.parent)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(libs, indent=2))
-        tmp.replace(p)                       # atomic
-    except OSError:
-        pass                                 # never let a disk hiccup break the app
+    check_writable(p)
+    make_dirs(p.parent)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(libs, indent=2))
+    tmp.replace(p)                           # atomic
 
 
 def names() -> list[str]:

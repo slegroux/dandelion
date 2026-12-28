@@ -83,7 +83,9 @@ def cmd_up(args):
     except KeyboardInterrupt:
         print("\nClosing tunnel…")
         close_tunnel(proc)
-    return 0
+        return 0
+    print(f"The tunnel closed (ssh exit code {proc.returncode}).", file=sys.stderr)
+    return proc.returncode or 1
 
 
 def _ignore_repo_data_env():
@@ -269,7 +271,11 @@ def cmd_library(args):
     backend, warning = connect(get_target())
     if warning:
         print(f"  ⚠ {warning}")
-    result = nbdev_export.build_library(backend, lib, dest, pkg)
+    try:
+        result = nbdev_export.build_library(backend, lib, dest, pkg)
+    except ValueError as e:
+        print(f"Not built: {e}")
+        return 1
     if not result["modules"]:
         print(f"No cells tagged `#| export {lib}:<module>` found across dialogs — "
               f"emitted an empty scaffold at {dest}.")

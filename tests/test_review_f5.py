@@ -95,15 +95,14 @@ def test_exec_stop_unknown_run_is_noop():
     assert res["ok"] is False
 
 
-def test_only_one_active_run_per_dialog():
-    # While a run is active, exec_start returns the SAME run_id (the per-dialog lock
-    # guarantees one worker at a time; we don't spawn a second, blocked one).
+def test_a_run_started_while_one_is_active_is_refused_not_given_its_id():
     dialog = "f5/single"
-    code = "import time\ntime.sleep(0.3)"
-    first = kernel_server.exec_start(dialog, code)
-    second = kernel_server.exec_start(dialog, "print('other')")
-    assert first == second
-    _poll_until_done(dialog, first)
+    first = kernel_server.exec_start(dialog, "import time\ntime.sleep(0.3)\nprint('first')")
+    assert kernel_server.exec_start(dialog, "other = 1") is None
+    assert _poll_until_done(dialog, first)["output"] == "first"
+    assert "other" not in kernel_server._ns(dialog)
+    again = kernel_server.exec_start(dialog, "print('second')")
+    assert _poll_until_done(dialog, again)["output"] == "second"
 
 
 def test_mock_backend_exec_start():
