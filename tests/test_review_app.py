@@ -191,7 +191,7 @@ def test_prompt_run_uses_selected_picker_model():
     assert model_of(m.id) == "claude-opus-high"
 
     # a cell stamped with a stale/uninstalled model is overridden to the picker
-    m2 = app.STATE["backend"].add("guard/test", "q2", "prompt", model="codex-gpt-5.5-high")
+    m2 = app.STATE["backend"].add("guard/test", "q2", "prompt", model="codex-default-high")
     client.post("/cell/run", data={"id": m2.id, "content": m2.content})
     assert model_of(m2.id) == "claude-opus-high"
 

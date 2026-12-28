@@ -30,12 +30,21 @@ from .claude_cli import (
 )
 
 
+# A None model passes no --model, so Codex uses the one it recommends for the account
+# (or the user's own config). A version named here breaks when OpenAI retires it.
 _CODEX_MODEL_CONFIG = {
-    "codex-gpt-5.5-high": ("gpt-5.5", "high"),
-    "codex-gpt-5.5-xhigh": ("gpt-5.5", "xhigh"),
+    "codex-default-high": (None, "high"),
+    "codex-default-xhigh": (None, "xhigh"),
+    # Retired from Codex for ChatGPT sign-in on 2026-10-14. Saved cells and custom
+    # target files may still name them: run those on the default model instead.
+    "codex-gpt-5.5-high": (None, "high"),
+    "codex-gpt-5.5-xhigh": (None, "xhigh"),
     "codex-gpt-5.6-luna-low": ("gpt-5.6-luna", "low"),
 }
 CLI_MODELS = set(_CODEX_MODEL_CONFIG)
+# Out of the picker, but answers they wrote keep their name.
+RETIRED_LABELS = {"codex-gpt-5.5-high": "Codex · GPT-5.5 high",
+                  "codex-gpt-5.5-xhigh": "Codex · GPT-5.5 xhigh"}
 
 MISSING = ("[Codex CLI: the `codex` binary isn't on PATH. Install Codex CLI "
            "and run `codex` once to sign in/configure it.]")
@@ -173,14 +182,14 @@ def _mcp_overrides(dialog: str) -> list[str]:
     return out
 
 
-def _model_config(model_id: str | None) -> tuple[str, str] | tuple[None, None]:
+def _model_config(model_id: str | None) -> tuple[str | None, str]:
     """Map Dandelion model ids to concrete Codex CLI model + reasoning flags."""
     if model_id in _CODEX_MODEL_CONFIG:
         return _CODEX_MODEL_CONFIG[model_id]
     env = os.environ.get("DANDELION_CODEX_CLI_MODEL")
     if env:
         return env, os.environ.get("DANDELION_CODEX_CLI_REASONING", "high")
-    return _CODEX_MODEL_CONFIG["codex-gpt-5.5-high"]
+    return _CODEX_MODEL_CONFIG["codex-default-high"]
 
 
 def _session_ok(st: dict | None, context: str, mode: str | None,

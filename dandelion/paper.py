@@ -169,7 +169,7 @@ def _marker_convert(path: str) -> tuple[str, dict]:
     except ImportError as e:
         raise RuntimeError(
             "PDF conversion requires marker — install the `paper` extra: "
-            'uv sync --extra paper  (or: uv pip install "dandelion[paper]")'
+            'uv sync --inexact --extra paper'
         ) from e
     if _converter is None:
         _converter = PdfConverter(artifact_dict=create_model_dict())

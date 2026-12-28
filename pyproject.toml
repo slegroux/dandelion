@@ -28,7 +28,7 @@ dependencies = [
 # (a) torch is large and (b) the kernel server is a standalone HTTP process, so
 # this stack belongs wherever the kernel actually runs — which can be a separate
 # venv, or the H100 — while the app stays lean. Install it where the kernel runs:
-#   uv pip install "dandelion[kernel]"                          # one venv, or
+#   uv sync --inexact --extra kernel                          # one venv, or
 #   uv run --extra kernel python -m server.kernel_server --port 5055   # kernel only
 kernel = [
     "numpy",
@@ -48,13 +48,13 @@ ml = ["dandelion[kernel]"]   # back-compat alias for the former name
 # (uses torch + downloads models on first use) and GPL-3.0, so packaged as an
 # extra — but *required* to open PDFs: without it the reading panel shows the
 # install hint (no text-only fallback). Already-cached papers still open.
-#   uv pip install "dandelion[paper]"
+#   uv sync --inexact --extra paper
 paper = ["marker-pdf"]
 
 # High-quality web page / blog → markdown: trafilatura extracts just the main
 # article (no nav/ads/boilerplate), torch-free and fast. Without it, URL import
 # falls back to the base bs4 + markdownify heuristic.
-#   uv pip install "dandelion[web]"
+#   uv sync --inexact --extra web
 web = ["trafilatura"]
 
 # Talk to the real Answer.AI SolveIt server instead of the bundled kernel.
@@ -63,7 +63,7 @@ solveit = ["solveit_client"]
 # Build a Python library from tagged cells (the 📦 Libraries page / `dandelion
 # library build`). Without it, Build still emits the nbdev notebooks; nbdev
 # tangles them into the .py package + docs.
-#   uv pip install "dandelion[nbdev]"
+#   uv sync --inexact --extra nbdev
 nbdev = ["nbdev"]
 dev = ["pytest", "ruff"]
 

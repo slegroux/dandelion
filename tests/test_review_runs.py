@@ -113,7 +113,7 @@ def test_completion_and_injection_do_not_wait_for_a_running_cell(monkeypatch):
 # ---- sessions -------------------------------------------------------------------
 CLIS = [(cc, cc.CLI_SESSIONS, "claude_bin", {"model": None, "effort": None}),
         (cx, cx.CODEX_SESSIONS, "codex_bin",
-         {"model": "gpt-5.5", "effort": "high", "tools": False, "version": cx._SESSION_VERSION})]
+         {"model": None, "effort": "high", "tools": False, "version": cx._SESSION_VERSION})]
 
 
 def _resumes(cli, dialog, ctx):

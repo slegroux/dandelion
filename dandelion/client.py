@@ -46,7 +46,7 @@ def _fallback_model() -> str:
     try:
         return effective_default_model()
     except Exception:  # noqa: BLE001 — no/unreadable config: keep the CLI default
-        return "codex-gpt-5.5-high"
+        return "codex-default-high"
 
 
 @dataclass
@@ -1815,7 +1815,7 @@ def connect(target: Target) -> tuple[object, str | None]:
             return HttpKernelBackend(target), None
         return LiveBackend(target), None
     except ImportError:
-        return MockBackend(), "solveit_client not installed (pip install solveit_client)"
+        return MockBackend(), "solveit_client not installed (uv sync --inexact --extra solveit)"
     except (urllib.error.URLError, OSError, TimeoutError) as e:
         # Expected "server down / unreachable" shape → degrade to the mock quietly.
         return MockBackend(), str(e)

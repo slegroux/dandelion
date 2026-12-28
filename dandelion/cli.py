@@ -214,7 +214,7 @@ def cmd_serve(_):
 
     from . import datadir
     # Default to loopback: the UI is single-user with global state and holds your
-    # API keys. Opt into network exposure explicitly via DANDELION_HOST=0.0.0.0.
+    # API keys. _LocalGuard (app.py) refuses other machines whatever DANDELION_HOST says.
     host = os.environ.get("DANDELION_HOST", "127.0.0.1")
     port = int(os.environ.get("DANDELION_PORT", "8000"))
     # DANDELION_RELOAD=1 → auto-restart on source edits (dev convenience). Reload

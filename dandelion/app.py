@@ -1,8 +1,7 @@
 """Dandelion — a clean, Claude-desktop-style interface for SolveIt.
 
 Run:
-    pip install python-fasthtml pyyaml solveit_client
-    python -m dandelion.app          # then open http://localhost:8000
+    DANDELION_TARGET=kernel uv run python -m dandelion.cli serve   # then open http://localhost:8000
 
 The whole point: the target switcher in the top-right flips between your laptop
 ('local') and the H100 ('h100'). Everything else stays identical.
@@ -33,7 +32,7 @@ from .client import (connect, save_failure, build_context, collect_images, count
                      est_tokens, _InMemoryBackend, MockBackend, HttpKernelBackend, KernelBusy)
 from .claude_cli import (stream as stream_claude, call as call_claude,
                          cost_for, CLI_MODELS, AI_MODES, DEFAULT_MODE)
-from .codex_cli import stream as stream_codex, CLI_MODELS as CODEX_CLI_MODELS
+from .codex_cli import stream as stream_codex, CLI_MODELS as CODEX_CLI_MODELS, RETIRED_LABELS
 from . import secrets_store, export, libraries, nbdev_export, scaffold, datadir
 from . import claude_cli, codex_cli
 from . import groups as groupslib
@@ -1017,14 +1016,14 @@ def _model_label(mid: str | None, default: str | None = None) -> str:
         try:
             mid = effective_default_model()
         except Exception:  # noqa: BLE001
-            return "Codex · GPT-5.5 high"
+            return "Codex · default model, high"
     try:
         for m in list_models():
             if m["id"] == mid:
                 return m["label"]
     except Exception as e:  # noqa: BLE001 — config issue: show the id rather than crash
         _dbg(f"_model_label({mid!r}) fell back to raw id: {e}")
-    return default or mid
+    return RETIRED_LABELS.get(mid) or default or mid
 
 
 def _rich_view(item):
@@ -2337,7 +2336,7 @@ def SettingsPage(saved=False, data_msg=None):
         _plan_card("ChatGPT subscription (Plus / Pro)", via="codex CLI", st=xst,
                    status=xstatus, status_cls=xcls, login_cmd="codex login", check_cmd="codex login status",
                    install_hint="Install the Codex CLI (npm i -g @openai/codex), then sign in with: codex login",
-                   used_by="the “Codex · GPT” models"),
+                   used_by="the “Codex” models"),
     ]
 
     rows = []

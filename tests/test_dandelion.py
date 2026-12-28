@@ -53,7 +53,7 @@ def test_token_from_env(monkeypatch):
 def test_models_and_default():
     ids = [m["id"] for m in targets.list_models()]
     assert ids == [
-        "codex-gpt-5.5-high", "codex-gpt-5.5-xhigh", "codex-gpt-5.6-luna-low",
+        "codex-default-high", "codex-default-xhigh", "codex-gpt-5.6-luna-low",
         "claude-fable-low", "claude-fable-medium", "claude-fable-high",
         "claude-fable-xhigh", "claude-fable-max",
         "claude-sonnet-low", "claude-sonnet-medium", "claude-sonnet-high",
@@ -61,7 +61,7 @@ def test_models_and_default():
         "claude-opus-low", "claude-opus-medium", "claude-opus-high",
         "claude-opus-xhigh", "claude-opus-max",
         "claude", "claude-api-opus", "claude-api-fable", "glm"]
-    assert targets.default_model() == "codex-gpt-5.5-high"
+    assert targets.default_model() == "codex-default-high"
 
 
 def test_unknown_target_raises():
@@ -305,17 +305,17 @@ def test_fallback_model_is_cli_not_api():
     from unittest.mock import patch
     from dandelion.client import _fallback_model
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
-        assert _fallback_model() == "codex-gpt-5.5-high"
+        assert _fallback_model() == "codex-default-high"
 
 
 def test_model_label_resolves_id_to_friendly_name():
     from unittest.mock import patch
     import dandelion.app as app
-    assert app._model_label("codex-gpt-5.5-high") == "Codex · GPT-5.5 high"
+    assert app._model_label("codex-default-high") == "Codex · default model, high"
     assert app._model_label("claude-opus-high") == "Claude · Opus high"
     assert app._model_label("claude") == "Claude API · Sonnet 5.6"
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
-        assert app._model_label(None) == "Codex · GPT-5.5 high"  # model-less -> default label
+        assert app._model_label(None) == "Codex · default model, high"  # model-less -> default label
     assert app._model_label("nope") == "nope"            # unknown id passes through
 
 
@@ -335,7 +335,7 @@ def test_kernel_prompt_without_model_routes_to_cli_default():
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
         b.exec("d", "_x")                                # codex present -> codex default
     assert sent["path"] == "/prompt"
-    assert sent["body"]["model"] == "codex-gpt-5.5-high"  # not a provider API path
+    assert sent["body"]["model"] == "codex-default-high"  # not a provider API path
 
 
 def test_set_type_converts_and_clears_stale_output():
@@ -1081,7 +1081,7 @@ def test_codex_cli_builds_read_only_exec_prompt(monkeypatch):
     assert "--ephemeral" not in cmd
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "--skip-git-repo-check" in cmd
-    assert cmd[cmd.index("--model") + 1] == "gpt-5.5"
+    assert "--model" not in cmd            # Codex picks its recommended model
     assert 'model_reasoning_effort="high"' in cmd
     assert "MODE — Concise" in cmd[-1]
     assert "<code>x=1</code>" in cmd[-1]
@@ -1095,10 +1095,24 @@ def test_codex_cli_selected_model_maps_to_cli_flags(monkeypatch):
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
 
-    cmd = cx._build_cmd("codex/d", "hi", model="codex-gpt-5.5-xhigh")
+    cmd = cx._build_cmd("codex/d", "hi", model="codex-default-xhigh")
 
-    assert cmd[cmd.index("--model") + 1] == "gpt-5.5"
+    assert "--model" not in cmd            # Codex picks its recommended model
     assert 'model_reasoning_effort="xhigh"' in cmd
+
+
+def test_retired_codex_model_runs_on_the_default_and_keeps_its_label(monkeypatch):
+    import dandelion.app as app
+    import dandelion.codex_cli as cx
+    monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
+    monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
+
+    cmd = cx._build_cmd("codex/retired", "hi", model="codex-gpt-5.5-xhigh")
+
+    assert "--model" not in cmd and "gpt-5.5" not in cmd
+    assert 'model_reasoning_effort="xhigh"' in cmd
+    assert app._model_label("codex-gpt-5.5-high") == "Codex · GPT-5.5 high"
+    assert "codex-gpt-5.5-high" not in [m["id"] for m in app.list_models()]
 
 
 def test_codex_cli_env_model_override_fallback(monkeypatch):
@@ -1138,7 +1152,7 @@ def test_codex_cli_resume_edit_previous_cell_reminds_tool_use(monkeypatch):
     context = '<code n="1" id="_prev">x = 1</code>'
     cx.CODEX_SESSIONS["codex/edit-prev"] = {
         "id": "thread-9", "sent": context, "mode": None,
-        "model": "gpt-5.5", "effort": "high", "tools": True, "version": 1}
+        "model": None, "effort": "high", "tools": True, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "1")
@@ -1189,14 +1203,14 @@ def test_codex_cli_records_session_after_success(monkeypatch):
     assert "resume" not in cmd
     assert cx.CODEX_SESSIONS["codex/s1"] == {
         "id": "thread-1", "sent": "<code>x=1</code>", "mode": "concise",
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1, "asked": "q"}
+        "model": None, "effort": "high", "tools": False, "version": 1, "asked": "q"}
 
 
 def test_codex_cli_appended_cells_resume_with_delta(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s2"] = {
         "id": "thread-9", "sent": "<code>x=1</code>", "mode": None,
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": None, "effort": "high", "tools": False, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
@@ -1219,7 +1233,7 @@ def test_codex_cli_edit_above_starts_fresh_session(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s3"] = {
         "id": "thread-old", "sent": "<code>x=1</code>\n<code>y=2</code>",
-        "mode": None, "model": "gpt-5.5", "effort": "high", "tools": False,
+        "mode": None, "model": None, "effort": "high", "tools": False,
         "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
@@ -1240,7 +1254,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s4"] = {
         "id": "thread-old", "sent": "<code>x=1</code>", "mode": "learning",
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": None, "effort": "high", "tools": False, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
@@ -1251,7 +1265,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
 
     cx.CODEX_SESSIONS["codex/s4"]["mode"] = "standard"
     cmd = cx._build_cmd("codex/s4", "q", context="<code>x=1</code>\n<code>y=2</code>",
-                        mode="standard", model="codex-gpt-5.5-xhigh")
+                        mode="standard", model="codex-default-xhigh")
     assert cmd[:2] == ["/usr/bin/codex", "exec"] and "resume" not in cmd
 
     cx.CODEX_SESSIONS["codex/s4"]["effort"] = "xhigh"
@@ -1259,7 +1273,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
     monkeypatch.setenv("DANDELION_APP_URL", "http://127.0.0.1:8000")
     monkeypatch.setenv("DANDELION_MCP_TOKEN", "tok")
     cmd = cx._build_cmd("codex/s4", "q", context="<code>x=1</code>\n<code>y=2</code>",
-                        mode="standard", model="codex-gpt-5.5-xhigh")
+                        mode="standard", model="codex-default-xhigh")
     assert cmd[:2] == ["/usr/bin/codex", "exec"] and "resume" not in cmd
 
 
@@ -1272,7 +1286,7 @@ def test_run_prompt_routes_codex_cli_to_the_module(monkeypatch):
     monkeypatch.setattr(cx, "_run_cli",
                         lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "routed", "stderr": ""})())
 
-    assert ks.run_prompt("codex/route", "q", "codex-gpt-5.5-high", context="c") == "routed"
+    assert ks.run_prompt("codex/route", "q", "codex-default-high", context="c") == "routed"
 
 
 def test_run_prompt_routes_codex_prefix_models_to_cli(monkeypatch):
@@ -1754,9 +1768,9 @@ def test_send_prompt_with_codex_cli_defers_to_stream():
     app.STATE["dialog"] = "stream/codex-send"
     app.STATE["backend"].messages("stream/codex-send")
     app.STATE["pending_stream"] = None
-    app.send(content="hello?", msg_type="prompt", model="codex-gpt-5.5-high")
+    app.send(content="hello?", msg_type="prompt", model="codex-default-high")
     m = app.STATE["backend"].messages("stream/codex-send")[-1]
-    assert m.model == "codex-gpt-5.5-high"
+    assert m.model == "codex-default-high"
     assert m.output == ""
     assert app.STATE["pending_stream"] == ("stream/codex-send", m.id)
     app.STATE["pending_stream"] = None
@@ -1814,7 +1828,7 @@ def test_stream_route_uses_codex_streamer(monkeypatch):
     app.STATE["dialog"] = "stream/codex-route"
     b = app.STATE["backend"]
     b.messages("stream/codex-route")
-    m = b.add("stream/codex-route", "add x and y?", "prompt", model="codex-gpt-5.5-high")
+    m = b.add("stream/codex-route", "add x and y?", "prompt", model="codex-default-high")
     app.STATE["pending_stream"] = ("stream/codex-route", m.id)
     monkeypatch.setattr(app, "stream_codex", lambda d, c, ctx, model=None, mode=None: iter(["C", "X"]))
 
