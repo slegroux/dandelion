@@ -38,7 +38,7 @@ subsystem they harden (backend, kernel, app, audio, recall, scaffold, s1/s5/s6�
 
 Three layers, each swappable:
 
-**UI** — `dandelion/app.py` (~3200 lines, the bulk of the app) is a single FastHTML
+**UI** — `dandelion/app.py` (~4700 lines, the bulk of the app) is a single FastHTML
 server. Cells render server-side (mistune for markdown, Pygments for code — offline,
 no CDN); interactions swap only the conversation via htmx, never a full reload.
 Client-side behavior lives in `dandelion/static/js/*` (thin, vendored libs in

@@ -199,7 +199,7 @@ so it stays light; logs go to `~/Library/Logs/Dandelion/`. Re-run `just app`
 if you move the project (the path is baked into the bundle). To stop everything
 from the terminal: `just stop`.
 
-The LLM SDKs (anthropic/openai/zhipuai) are in the base install, so Ask AI works
+The LLM SDKs (anthropic/openai/zai-sdk) are in the base install, so Ask AI works
 as soon as you add a key in Settings — no extra flag needed.
 
 The bundled `kernel` target (`backend: kernel` in `targets.yaml`) runs real Python

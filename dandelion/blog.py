@@ -266,7 +266,6 @@ def _load_manifest(dest: str) -> dict[str, str]:
 
 
 def _save_manifest(dest: str, manifest: dict[str, str]) -> None:
-    import os
     from pathlib import Path
 
     from .datadir import make_dirs

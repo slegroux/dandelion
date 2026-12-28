@@ -25,10 +25,10 @@ def test_export_folder_links_resolve_and_extensions(tmp_path):
     md = export_folder(_msgs(), tmp_path / "out", "My Dialog")
     text = md.read_text()
     links = re.findall(r"!\[output\]\(([^)]+)\)", text)
-    assert [l.rsplit(".", 1)[1] for l in links] == ["png", "jpg", "svg"]
+    assert [link.rsplit(".", 1)[1] for link in links] == ["png", "jpg", "svg"]
     assert "data:" not in text
-    for l in links:
-        assert (md.parent / l).is_file()
+    for link in links:
+        assert (md.parent / link).is_file()
     assert "<svg" in (md.parent / "my_dialog_files" / "cell-2-3.svg").read_text()
     assert text.startswith(MARKER + "\n")
     assert (md.parent / "my_dialog.ipynb").is_file()
