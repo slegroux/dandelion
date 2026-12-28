@@ -2179,7 +2179,9 @@ def ModeSelect():
     """The SolveIt AI mode — how the assistant should respond (learning/concise/
     standard). Submitted with the send form (name="ai_mode") and remembered."""
     cur = STATE.get("ai_mode", DEFAULT_MODE)
-    opts = [Option(label, value=mid, selected=(mid == cur)) for mid, label in AI_MODES]
+    says = {"learning": "hints", "concise": "short", "standard": "full"}
+    opts = [Option(f"{label} · {says[mid]}" if mid in says else label, value=mid, selected=(mid == cur))
+            for mid, label in AI_MODES]
     return Select(*opts, name="ai_mode", cls="msel",
                   title="How the AI answers. Learning: hints and questions, so you work it out. "
                         "Concise: short answers. Standard: full answers.")

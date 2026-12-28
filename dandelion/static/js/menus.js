@@ -18,6 +18,11 @@
     var d = e.target;
     if(!d.open || !d.matches || !d.matches('#stream details.ins')) return;
     var menu = d.lastElementChild;
-    if(menu) menu.scrollIntoView({block: 'nearest'});
+    if(!menu) return;
+    menu.style.top = '';
+    if(getComputedStyle(menu).position === 'fixed'){      // phone: pinned to the screen, not the page
+      var r = menu.getBoundingClientRect(), room = window.innerHeight - 10;
+      if(r.bottom > room) menu.style.top = Math.max(10, room - r.height) + 'px';
+    } else menu.scrollIntoView({block: 'nearest'});
   }, true);
 })();

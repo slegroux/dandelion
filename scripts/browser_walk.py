@@ -535,6 +535,29 @@ def a_lost_connection_loses_no_text(pg, w):
 
 
 @step
+def a_newcomer_tries_an_example_and_the_menus(pg, w):
+    new_dialog(pg, w)
+    pg.get_by_role("button", name="Understand attention").click()
+    expect(pg.locator("#composerInput")).to_have_value(re.compile("attention"))
+    pg.get_by_role("button", name="Plot a wave").click()
+    expect(pg.locator("#msgType")).to_have_value("code")
+    expect(pg.locator("#stream .row")).to_have_count(0)      # only filled in, not sent
+    pg.locator(".composer .send").click()
+    expect(cell(pg, 0).locator("img.cell-img")).to_be_visible(timeout=90000)   # the first plot builds a font cache
+    press(cell(pg, 0), "Hide from AI")
+    expect(cell(pg, 0).locator(".cell-state")).to_have_text("hidden from AI")
+    press(cell(pg, 0), "Show to AI")
+    expect(cell(pg, 0).locator(".cell-state")).to_have_text("")
+    menu = more(cell(pg, 0))
+    expect(menu).to_be_in_viewport()
+    pg.keyboard.press("Escape")                              # closed by Esc, and by a click elsewhere
+    expect(menu).to_be_hidden()
+    more(cell(pg, 0))
+    pg.locator(".topbar .title-form").click()
+    expect(menu).to_be_hidden()
+
+
+@step
 def a_phone_shows_every_control(pg, w):
     name = new_dialog(pg, w)
     ctx = pg.context.browser.new_context(viewport={"width": 375, "height": 700}, has_touch=True, is_mobile=True)
@@ -544,6 +567,7 @@ def a_phone_shows_every_control(pg, w):
     def fits(where: str) -> None:
         cut = ph.evaluate("""() => { const w = document.documentElement.clientWidth;
             const bad = [...document.querySelectorAll('.topbar *, .composer *, .export[open] *')].filter(e => {
+                if (e.closest('.CodeMirror') && !e.matches('.CodeMirror')) return false;    // it scrolls inside
                 const b = e.getBoundingClientRect();
                 return b.width && b.height && (b.right > w + 1 || b.left < -1); });
             if (document.documentElement.scrollWidth > w) bad.push(document.documentElement);
@@ -568,12 +592,21 @@ def a_phone_shows_every_control(pg, w):
         expect(ph.locator(".side")).to_be_visible()
         expect(ph.locator(".main")).to_be_hidden()
         ph.locator("#tgl-side").tap()
+        ph.locator("#modeChips .mode[data-val=prompt]").tap()
         ph.locator("#composerInput").tap()
         fits("writing")
         ph.locator("#modeChips .mode[data-val=note]").tap()
         ph.locator("#composerInput").fill("from my phone")
         ph.locator(".composer .send").tap()
         expect(cell(ph, 0).locator(".note-view")).to_have_text("from my phone")
+        send_from = ph.locator(".composer .send")
+        for i in range(4):                                   # the last cell sits low on the screen
+            ph.locator("#composerInput").fill(f"note {i}")
+            send_from.tap()
+            expect(ph.locator("#stream .row:not(#pending-spinner)")).to_have_count(i + 2)
+        cell(ph, -1).locator(".tag").tap()
+        cell(ph, -1).locator("summary[title='More actions']").tap()
+        expect(cell(ph, -1).locator(".more-menu").get_by_role("button", name="Delete")).to_be_in_viewport(ratio=1)
         ph.goto(f"{w.base}/settings")
         fits("settings")
     finally:

@@ -496,7 +496,7 @@ sign-in tool isn't installed, or whose API key isn't set, appears once you set i
 (**Settings** lists them all).
 
 Next to it in the composer is a **mode** dropdown
-(`learning` / `concise` / `standard`) that tunes *how* the AI responds. The
+(**Learning · hints**, **Concise · short**, **Standard · full**) that tunes *how* the AI responds. The
 small-steps persona is always on underneath; the mode layers a directive on top:
 
 - **learning** (default) — favours your understanding over a finished answer. It
