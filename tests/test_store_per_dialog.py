@@ -25,6 +25,12 @@ def _f(name, local=False):
     return client._dialog_file(_d(local), name)
 
 
+def _private_list(text):
+    p = client._private_dialogs_path(KEY)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
 def _dialogs(tag="x", names=("zeta", "Alpha", "mid")):
     return {n: [Msg(f"{n}1", "note", f"{tag}-{n}")] for n in names}
 
@@ -53,13 +59,14 @@ RAW = {
 
 def test_old_to_new_to_old_is_the_same_json(tmp_path):
     p = _legacy(tmp_path, RAW)
-    (tmp_path / "dialogs-kernel.local.json").write_text(json.dumps({"priv": []}))
+    _private_list("priv\n")
+    client._local_store_path(KEY).write_text(json.dumps({"priv": []}))
     assert client.split_store(KEY)
     assert not p.exists() and p.with_name(p.name + ".pre-split").is_file()
     assert client._read_dir(_d()) == RAW and list(client._read_dir(_d())) == list(RAW)
     assert client.join_store(KEY)
     assert json.loads(p.read_text()) == RAW and list(json.loads(p.read_text())) == list(RAW)
-    assert json.loads((tmp_path / "dialogs-kernel.local.json").read_text()) == {"priv": []}
+    assert json.loads(client._local_store_path(KEY).read_text()) == {"priv": []}
     assert not _d().exists() and (tmp_path / "dialogs-kernel.d.pre-join").is_dir()
     assert client.split_store(KEY)                       # and again: nothing is overwritten
     assert client._read_dir(_d()) == RAW
@@ -107,8 +114,8 @@ def test_two_stores_edit_different_dialogs_and_both_survive(tmp_path):
     a, b = client._load_dialogs(KEY), client._load_dialogs(KEY)    # two Macs, same start
     a["zeta"].append(Msg("a2", "note", "from A"))
     _save_dialogs(KEY, a)
-    client._DIGESTS[str(_d())] = {n: client._digest(client._dialog_body(     # B's own memory
-        n, [m.__dict__ for m in b[n]])) for n in b}
+    client._DIGESTS[str(_d())] = {n: client._digest(     # B's own memory
+        [m.__dict__ for m in b[n]]) for n in b}
     b["mid"].append(Msg("b2", "note", "from B"))
     _save_dialogs(KEY, b)
     got = _text(client._load_dialogs(KEY))
@@ -152,12 +159,13 @@ def test_a_deleted_or_renamed_dialog_loses_its_file_but_is_snapshotted(tmp_path)
 
 
 def test_private_dialogs_stay_in_the_local_folder(tmp_path):
-    (tmp_path / "dialogs-kernel.private").write_text("secret\n")
+    _private_list("secret\n")
     _save_dialogs(KEY, _dialogs(names=("pub", "secret")))
     assert _files() == [_f("pub").name] and _files(True) == [_f("secret", True).name]
     assert client._load_dialogs(KEY)["secret"][0].content == "x-secret"
-    (tmp_path / "dialogs-kernel.private").write_text("")      # made public again
-    _save_dialogs(KEY, client._load_dialogs(KEY))
+    loaded = client._load_dialogs(KEY)
+    client._write_private_dialogs(KEY, set())      # made public again
+    _save_dialogs(KEY, loaded)
     assert sorted(_files()) == sorted([_f("pub").name, _f("secret").name])
     assert not _d(True).exists()
 
@@ -217,7 +225,7 @@ def test_a_deleted_dialog_does_not_trip_the_missing_file_guard(tmp_path):
 
 
 def test_backup_and_restore_carry_the_folders(tmp_path):
-    (tmp_path / "dialogs-kernel.private").write_text("secret\n")
+    _private_list("secret\n")
     _save_dialogs(KEY, _dialogs(names=("pub", "secret")))
     arc, _ = datadir.backup(tmp_path / "b.tar.gz")
     import shutil
@@ -321,7 +329,7 @@ def test_an_old_file_next_to_the_folder_is_merged_not_ignored(tmp_path):
 
 def test_making_a_dialog_private_writes_the_private_copy_before_deleting_the_public_one(tmp_path, monkeypatch):
     _save_dialogs(KEY, _dialogs(names=("diary", "other")))
-    (tmp_path / "dialogs-kernel.private").write_text("diary\n")
+    _private_list("diary\n")
     loaded = client._load_dialogs(KEY)
     real = client._write_dialog_store
 
@@ -342,7 +350,7 @@ def test_snapshots_of_a_private_dialog_leave_the_synced_root(tmp_path):
     _save_dialogs(KEY, _dialogs(tag="a", names=("diary",)))
     _save_dialogs(KEY, _dialogs(tag="b", names=("diary",)))
     assert client._snapshots(_f("diary"))
-    (tmp_path / "dialogs-kernel.private").write_text("diary\n")
+    _private_list("diary\n")
     _save_dialogs(KEY, _dialogs(tag="c", names=("diary",)))
     assert client._snapshots(_f("diary")) == []
     assert not [f for f in (tmp_path / "backups").glob("*diary*")]
@@ -399,13 +407,13 @@ def test_private_snapshots_of_two_roots_are_kept_apart(tmp_path, monkeypatch):
     other = tmp_path / "other"
     other.mkdir()
     (other / datadir.MARKER).write_text("")
-    (tmp_path / "dialogs-kernel.private").write_text("journal\n")
-    (other / "dialogs-kernel.private").write_text("journal\n")
+    _private_list("journal\n")
     _save_dialogs(KEY, {"journal": [Msg("1", "note", "A0")]})
     _save_dialogs(KEY, {"journal": [Msg("1", "note", "A1")]})
     here = client._snapshot_dir(_f("journal", True))
     monkeypatch.setenv("DANDELION_DATA", str(other))
     datadir.unfreeze_root()
+    _private_list("journal\n")
     _save_dialogs(KEY, {"journal": [Msg("1", "note", "B0")]})
     _save_dialogs(KEY, {"journal": [Msg("1", "note", "B1")]})
     there = client._snapshot_dir(client._dialog_file(client._dir_path(KEY, True), "journal"))
@@ -468,3 +476,217 @@ def test_restore_warns_about_an_old_file_beside_a_folder(tmp_path, capsys):
     (tmp_path / "dialogs-kernel.json").unlink()
     datadir.restore(arc)
     assert "next to its dialog folder" in capsys.readouterr().err
+
+
+# ---- local-only dialogs never reach a folder that may sync ----------------------------
+def _texts_under(root):
+    return "".join(f.read_text() for f in root.rglob("*") if f.is_file() and "home" not in f.parts[len(root.parts):][:1])
+
+
+def test_local_only_dialogs_and_their_names_live_outside_the_data_folder(tmp_path):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.add("pub", "hi", "note")
+    b.set_private("diary", True)
+    b.add("diary", "PRIVATE-MORE", "note")
+    assert tmp_path not in [client._dir_path(KEY, True).parent, client._private_dialogs_path(KEY).parent]
+    assert "PRIVATE" not in _texts_under(tmp_path)
+    assert not [f for f in tmp_path.iterdir() if "local" in f.name or "private" in f.name]
+    assert set(client._load_dialogs(KEY)) == {"diary", "pub"}
+
+
+def test_on_the_default_root_they_stay_where_they_were(tmp_path, monkeypatch):
+    monkeypatch.delenv("DANDELION_DATA")
+    assert client._dir_path(KEY, True).parent == datadir.data_root()
+    assert client._private_dialogs_path(KEY).parent == datadir.data_root()
+
+
+@pytest.mark.parametrize("how", ["missing", "unreadable"])
+def test_a_lost_list_of_names_does_not_publish_local_only_dialogs(tmp_path, how):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    for fresh in (False, True):                  # this process, then after a restart
+        p = client._private_dialogs_path(KEY)
+        if how == "missing":
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(b"\xff\xfe\xff")
+        if fresh:
+            client._PRIVATE_SEEN.clear()
+            b = client._InMemoryBackend(store_key=KEY)
+        b.add("pub", "an unrelated edit", "note")
+        assert b.is_private("diary")
+        assert "diary" not in client._read_dir(_d()) and "diary" in client._read_dir(_d(True))
+
+
+def _old_layout(tmp_path, names="diary\n"):
+    """What an older version left in the data folder."""
+    _save_dialogs(KEY, _dialogs(names=("pub",)))
+    d = tmp_path / "dialogs-kernel.local.d"
+    d.mkdir()
+    client._dialog_file(d, "diary").write_text(client._dialog_body(
+        "diary", [{"id": "1", "msg_type": "note", "content": "PRIVATE-TEXT"}]))
+    (tmp_path / "dialogs-kernel.private").write_text(names)
+
+
+def test_local_only_dialogs_an_older_version_left_in_the_folder_are_moved_out(tmp_path):
+    _old_layout(tmp_path)
+    b = client._InMemoryBackend(store_key=KEY)
+    assert b._dialogs["diary"][0].content == "PRIVATE-TEXT" and b.is_private("diary")
+    b.add("pub", "x", "note")
+    assert "PRIVATE" not in _texts_under(tmp_path)
+    assert not [f for f in tmp_path.iterdir() if "local" in f.name or "private" in f.name]
+    assert any("moved out of the data folder" in n for n in client.STORE_NOTICES)
+    client.STORE_NOTICES.clear()
+
+
+def test_a_move_cut_short_is_finished_and_a_differing_copy_is_kept(tmp_path):
+    import shutil
+    _old_layout(tmp_path)
+    old = tmp_path / "dialogs-kernel.local.d"
+    client._dir_path(KEY, True).parent.mkdir(parents=True)
+    shutil.copytree(old, client._dir_path(KEY, True))        # copied, not yet deleted
+    assert "diary" in client._load_dialogs(KEY) and not old.exists()
+    old.mkdir()
+    client._dialog_file(old, "diary").write_text(client._dialog_body("diary", []))
+    assert client._load_dialogs(KEY)["diary"][0].content == "PRIVATE-TEXT"
+    assert old.exists() and any("was left where it is" in n for n in client.STORE_NOTICES)
+    client.STORE_NOTICES.clear()
+
+
+def test_a_failed_move_leaves_the_old_copy_and_does_not_start(tmp_path, monkeypatch):
+    _old_layout(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(client, "_move_out", lambda s, d: (_ for _ in ()).throw(OSError(28, "full")))
+        with pytest.raises(client.StoreUnreadable):
+            client._load_dialogs(KEY)
+    assert (tmp_path / "dialogs-kernel.local.d").is_dir()
+    assert "diary" in client._load_dialogs(KEY)
+    client.STORE_NOTICES.clear()
+
+
+def test_a_read_only_folder_is_not_touched_by_the_move(tmp_path, monkeypatch):
+    _old_layout(tmp_path)
+    monkeypatch.setattr(datadir, "_in_use_refusal", lambda: "in use elsewhere")
+    assert "diary" not in client._load_dialogs(KEY)
+    assert (tmp_path / "dialogs-kernel.local.d").is_dir()
+    assert any("still holds local-only" in n for n in client.STORE_NOTICES)
+    client.STORE_NOTICES.clear()
+
+
+def test_a_backup_of_a_chosen_folder_restores_local_only_dialogs_into_the_default_one(tmp_path, monkeypatch):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    arc, _ = datadir.backup(tmp_path / "b.tar.gz")
+    monkeypatch.delenv("DANDELION_DATA")
+    monkeypatch.setenv("HOME", str(tmp_path / "other-mac"))
+    datadir.restore(arc)
+    assert client._InMemoryBackend(store_key=KEY).is_private("diary")
+    assert (datadir.data_root() / "dialogs-kernel.local.d").is_dir()
+
+
+def test_a_dialog_in_the_local_store_is_local_only_whatever_the_list_says(tmp_path):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    _private_list("# only a header: it was un-marked once, then a backup was restored\n")
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("pub", "x", "note")
+    assert b.is_private("diary") and "PRIVATE" not in _texts_under(tmp_path)
+
+
+def test_a_local_copy_that_differs_from_the_shared_dialog_is_kept_beside_it(tmp_path):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    _private_list("")
+    client._dialog_file(_d(), "diary").write_text(client._dialog_body(
+        "diary", [{"id": "9", "msg_type": "note", "content": "newer shared text"}]))
+    for _ in range(2):                                          # as loaded, then as saved
+        b = client._InMemoryBackend(store_key=KEY)
+        assert b._dialogs["diary"][0].content == "newer shared text" and not b.is_private("diary")
+        assert b._dialogs["diary (local copy)"][0].content == "PRIVATE-TEXT"
+        assert b.is_private("diary (local copy)") and len(b._dialogs) == 2
+        b.add("pub", "x", "note")
+        del b._dialogs["pub"]
+        b._save()
+        assert "PRIVATE" not in _texts_under(tmp_path)
+    client.STORE_NOTICES.clear()
+
+
+def test_a_rename_whose_list_could_not_be_saved_stays_local_only(tmp_path, monkeypatch):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    with monkeypatch.context() as m:
+        m.setattr(datadir, "_in_use_refusal", lambda: "in use elsewhere")
+        b.rename("diary", "journal")
+    b.add("pub", "x", "note")
+    assert b.is_private("journal") and "PRIVATE" not in _texts_under(tmp_path)
+    assert "journal" in client._private_dialogs_path(KEY).read_text()
+    assert client._InMemoryBackend(store_key=KEY).is_private("journal")
+
+
+def test_marking_a_dialog_local_only_takes_its_old_copies_out_of_the_folder(tmp_path):
+    _legacy(tmp_path, {"diary": [{"id": "1", "msg_type": "note", "content": "PRIVATE-TEXT"}],
+                       "pub": [{"id": "2", "msg_type": "note", "content": "hi"}]})
+    (tmp_path / "backups").mkdir(exist_ok=True)
+    (tmp_path / "backups" / "dialogs-kernel-20260101-000000-000000.json").write_text(
+        json.dumps({"diary": [{"content": "PRIVATE-TEXT"}]}))
+    b = client._InMemoryBackend(store_key=KEY)                 # split; .pre-split stays
+    b.add("other", "x", "note")
+    b.set_private("diary", True)
+    left = _texts_under(tmp_path)
+    assert "PRIVATE" not in left and "diary" not in left
+    kept = [f.name for f in datadir.private_root().rglob("*") if "PRIVATE" in
+            (f.read_text() if f.is_file() else "")]
+    assert "dialogs-kernel.local.json.pre-split" in kept
+    assert "dialogs-kernel.local-20260101-000000-000000.json" in kept
+    assert set(client._load_dialogs(KEY)) == {"diary", "pub", "other"}
+
+
+def test_old_private_snapshots_and_other_targets_are_moved_out_too(tmp_path):
+    _old_layout(tmp_path)
+    (tmp_path / "dialogs-h100.local.json").write_text(json.dumps({"x": [{"content": "PRIVATE"}]}))
+    (tmp_path / "dialogs-h100.private").write_text("x\n")
+    (tmp_path / "backups").mkdir(exist_ok=True)
+    (tmp_path / "backups" / "dialogs-kernel.local-20260101-000000-000000.json").write_text('{"d": "PRIVATE"}')
+    client._load_dialogs(KEY)
+    assert "PRIVATE" not in _texts_under(tmp_path) and not list(tmp_path.glob("*.private"))
+    assert client._read_private_dialogs("h100") == {"x"}
+    client.STORE_NOTICES.clear()
+
+
+def test_a_moved_data_folder_says_where_its_local_only_dialogs_are(tmp_path, monkeypatch):
+    root = tmp_path / "one"
+    root.mkdir()
+    (root / datadir.MARKER).write_text("")
+    monkeypatch.setenv("DANDELION_DATA", str(root))
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("diary", "PRIVATE-TEXT", "note")
+    b.set_private("diary", True)
+    was = datadir.private_root()
+    root.rename(tmp_path / "two")
+    monkeypatch.setenv("DANDELION_DATA", str(tmp_path / "two"))
+    assert "diary" not in client._load_dialogs(KEY)
+    note = next(n for n in client.STORE_NOTICES if str(was) in n)
+    assert str(datadir.private_root()) in note
+    was.rename(datadir.private_root())                          # what the notice says to do
+    assert "diary" in client._load_dialogs(KEY)
+    client.STORE_NOTICES.clear()
+
+
+def test_snapshots_under_an_earlier_name_leave_with_the_dialog(tmp_path):
+    b = client._InMemoryBackend(store_key=KEY)
+    b.add("draft", "PRIVATE-TEXT", "note")
+    b.add("pub", "x", "note")
+    b.delete_dialog("pub")                                      # another dialog's snapshot stays
+    b.rename("draft", "diary")
+    assert "PRIVATE" in _texts_under(tmp_path / "backups")
+    b.set_private("diary", True)
+    assert "PRIVATE" not in _texts_under(tmp_path)
+    assert list((tmp_path / "backups").glob("*d__pub*"))
+    kept = client._snapshot_dir(client._dir_path(KEY, True) / "x.json")
+    assert "PRIVATE" in "".join(f.read_text() for f in kept.iterdir())

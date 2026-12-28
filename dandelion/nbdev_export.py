@@ -22,6 +22,7 @@ nbdev builds from them) are generated and never hand-edited.
 from __future__ import annotations
 
 import json
+import re
 
 from .export import _directives, slug
 
@@ -83,11 +84,27 @@ def _notebook(cells: list[dict]) -> dict:
 def module_notebook(module: str, entries: list[dict]) -> dict:
     """An nbdev-ready notebook for one module: a ``#| default_exp`` header cell,
     then one ``#| export`` code cell per entry (with a provenance comment)."""
-    cells = [_code_cell(f"#| default_exp {module}")]
+    name = re.sub(r"\s+", "_", module)       # `lib:my mod` is a file name and an import
+    cells = [_code_cell(f"#| default_exp {name}")]
     for e in entries:
         src = f"#| export\n# source: {e['dialog']} #{e['id']}\n{e['body']}"
         cells.append(_code_cell(src))
     return _notebook(cells)
+
+
+def _is_ours(path: str, module: str) -> bool:
+    """Whether a notebook is one module_notebook wrote (and only that): its header cell,
+    then cells that each say which dialog they come from."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cells = json.load(f)["cells"]
+        srcs = [c["source"] if isinstance(c["source"], str) else "".join(c["source"])
+                for c in cells]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    head = re.fullmatch(r"#\|\s*default_exp\s+(.+)", srcs[0].strip()) if srcs else None
+    return head is not None and slug(head[1]) == module \
+        and all(s.startswith("#| export\n# source: ") for s in srcs[1:])
 
 
 def _pyproject_toml(pkg: str) -> str:
@@ -154,7 +171,7 @@ def write_files(dest: str, files: dict[str, str]) -> list[str]:
     for rel, content in sorted(files.items()):
         path = os.path.join(dest, rel)
         make_dirs(Path(os.path.dirname(path)))
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         written.append(path)
     return written
@@ -165,8 +182,8 @@ def prune_orphan_modules(dest: str, pkg: str, keep_modules) -> list[str]:
     longer in the library, so a retagged or deleted cell can't leave a phantom
     module behind — the cells stay the source of truth (graph-vs-tree.md).
 
-    Scoped tightly: only ``nbs/<module>.ipynb`` files are candidates (never
-    ``index.ipynb``), and a ``<pkg>/<module>.py`` is removed only when its matching
+    Scoped tightly: only ``nbs/<module>.ipynb`` files that Dandelion generated are
+    candidates (never ``index.ipynb`` or a notebook you wrote there), and a ``<pkg>/<module>.py`` is removed only when its matching
     generated notebook is being removed — so user files and nbdev's own
     ``__init__.py`` / ``_modidx.py`` are never touched. Returns removed relpaths.
     """
@@ -176,7 +193,7 @@ def prune_orphan_modules(dest: str, pkg: str, keep_modules) -> list[str]:
     removed: list[str] = []
     for nb in glob.glob(os.path.join(dest, "nbs", "*.ipynb")):
         stem = os.path.splitext(os.path.basename(nb))[0]
-        if stem == "index" or stem in keep:
+        if stem == "index" or stem in keep or not _is_ours(nb, stem):
             continue
         os.remove(nb)
         removed.append(os.path.relpath(nb, dest))
@@ -303,10 +320,21 @@ def build_library(backend, lib: str, dest: str, pkg_name: str | None = None) -> 
     pkg = slug(pkg_name or lib)
     modules = gather(backend, lib)
     module_files = _module_files(modules)
+    for rel in module_files:                # before anything is written
+        path = os.path.join(dest, rel)
+        if os.path.exists(path) and not _is_ours(path, os.path.splitext(os.path.basename(rel))[0]):
+            raise ValueError(f"{path} is a notebook Dandelion did not write. Tag the cells to "
+                             "another module name, or move that notebook.")
+
+    if not is_nbdev_project(dest) and os.path.exists(os.path.join(dest, "pyproject.toml")):
+        raise ValueError(f"{dest} has a pyproject.toml that is not nbdev's. Choose another "
+                         "folder, or add a [tool.nbdev] section to it.")
 
     if is_nbdev_project(dest):
         scaffold = "existing nbdev project (reused)"
     else:
+        def new(files):                     # what is already in the folder is the user's
+            return {f: t for f, t in files.items() if not os.path.exists(os.path.join(dest, f))}
         want = os.environ.get("DANDELION_NBDEV_SCAFFOLD", "1") != "0"
         ok, detail = (scaffold_nbdev(dest, pkg, *_git_identity())
                       if want else (False, "scaffold disabled"))
@@ -315,19 +343,19 @@ def build_library(backend, lib: str, dest: str, pkg_name: str | None = None) -> 
             # stub __init__.py with __version__ — its pyproject reads the version
             # dynamically from `<pkg>.__version__`, which must resolve before the
             # first `nbdev-export` can run (nbdev regenerates __init__ afterwards).
-            write_files(dest, {"nbs/index.ipynb": _index_ipynb(pkg),
-                               f"{pkg}/__init__.py": '__version__ = "0.0.1"\n'})
+            write_files(dest, new({"nbs/index.ipynb": _index_ipynb(pkg),
+                                   f"{pkg}/__init__.py": '__version__ = "0.0.1"\n'}))
             scaffold = detail
         else:                               # minimal, offline-safe project
-            write_files(dest, {"pyproject.toml": _pyproject_toml(pkg),
-                               "nbs/index.ipynb": _index_ipynb(pkg)})
+            write_files(dest, new({"pyproject.toml": _pyproject_toml(pkg),
+                                   "nbs/index.ipynb": _index_ipynb(pkg)}))
             scaffold = f"minimal pyproject ({detail})"
 
     # Reconcile against the live cell set BEFORE writing: drop notebooks (and their
     # tangled .py) for modules that no longer have any tagged cell, so a rebuild
     # after a retag/delete doesn't leave a phantom module in the package.
     pruned = prune_orphan_modules(dest, pkg, modules.keys())
-    write_files(dest, module_files)         # our module notebooks, always ours
+    write_files(dest, module_files)
     nbdev_ok, nb_detail = run_nbdev(dest)
     return {"pkg": pkg, "modules": sorted(modules), "files": sorted(module_files),
             "pruned": pruned, "scaffold": scaffold,

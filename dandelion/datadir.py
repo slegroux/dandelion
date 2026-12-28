@@ -8,6 +8,8 @@ All user data is local to the machine and never part of the git repo:
         dialogs-<target>.d/              notebooks: one file per dialog (cells, outputs)
         dialogs-<target>.local.d/        dialogs marked "keep local only"
         dialogs-<target>.private         names of those dialogs
+                                         (with another data folder, which may sync,
+                                         both stay on this machine: see private_root)
         recall.json                      spaced-repetition schedule
         libraries.json                   registered nbdev libraries
         blog/                            the Quarto blog project
@@ -37,7 +39,9 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tarfile
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -803,6 +807,62 @@ def local_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
+PRIVATE_DIR = "private-dialogs"
+
+
+def private_root() -> Path:
+    """Where dialogs marked "keep local only", and the list of their names, live: the
+    default root itself (never synced), else a folder for this data root in
+    local_dir(), since any other root may be a cloud drive."""
+    root = data_root()
+    if _is_default(root):
+        return root
+    import hashlib
+    base, here = local_dir() / PRIVATE_DIR, str(root.resolve())
+    own = base / hashlib.sha1(here.encode()).hexdigest()[:12]
+    if not own.is_dir():
+        for p, was in _private_roots():          # the same folder, its path spelt otherwise
+            with contextlib.suppress(OSError):
+                if was != here and os.path.samefile(was, root):
+                    return p
+    return own
+
+
+def _private_roots() -> list[tuple[Path, str]]:
+    """(folder of local-only dialogs, the data folder they belong to), for each known."""
+    out = []
+    for f in sorted((local_dir() / PRIVATE_DIR).glob("*.path")):
+        try:
+            if f.with_suffix("").is_dir():
+                out.append((f.with_suffix(""), f.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def note_private_root() -> None:
+    """Record which data folder private_root() belongs to, next to it (never inside a
+    data folder), so its dialogs can still be found after that folder is moved."""
+    p = private_root()
+    if p != data_root() and not p.with_suffix(".path").exists():
+        p.with_suffix(".path").write_text(f"{data_root().resolve()}\n")
+
+
+def moved_private_root() -> tuple[str, Path] | None:
+    """(data folder that is gone, its local-only dialogs), when this data folder has none
+    of its own: it may be that folder, moved."""
+    if private_root() == data_root() or private_root().is_dir():
+        return None
+    return next(((was, p) for p, was in _private_roots() if not Path(was).exists()), None)
+
+
+def _is_private_name(name: str) -> bool:
+    """dialogs-<key>.local.d, .local.json (with their backups), .private, or the sidebar
+    arrangement that names those dialogs (groups.py)."""
+    return bool(re.fullmatch(r"dialogs-.+\.(local\.(d|json)(\..+)?|private)|groups\.local\.json",
+                             name))
+
+
 def _local_machine_id() -> str:
     """A random id kept in local_dir()/machine-id (never backed up or restored, so a
     restored Mac doesn't pose as the old one, and never synced). If it can't be
@@ -1251,8 +1311,8 @@ def _walk(base: Path, prefix: str, special: list[Path],
         rel = p.relative_to(base)
         if _SKIP_DIRS.intersection(rel.parts[:-1]):
             continue
-        if prefix == "data/" and rel.parts[0] == "backups":
-            continue                             # the store's own snapshots
+        if prefix == "data/" and rel.parts[0] in ("backups", PRIVATE_DIR):
+            continue                             # snapshots; another root's local-only dialogs
         if ".corrupt-" in p.name:
             continue                             # damaged stores set aside
         if _skipped(p.name):
@@ -1275,6 +1335,10 @@ def _members(with_secrets: bool) -> list[tuple[Path, str]]:
         papers_inside = True
     out = [(p, a) for p, a in _walk(root, "data/", special, with_secrets)
            if not (papers_inside is False and a.startswith("data/papers/"))]
+    if (private := private_root()) != root:      # local-only dialogs live outside the root
+        mine = _walk(private, "data/", special, with_secrets)
+        have = {a for _, a in mine}
+        out = [(p, a) for p, a in out if a not in have] + mine
     if not papers_inside:                        # DANDELION_PAPERS elsewhere
         out += _walk(papers, "data/papers/", special, with_secrets)
     cfg = _config_files()
@@ -1308,14 +1372,25 @@ def backup(dest: str | Path | None = None, with_secrets: bool = False) -> tuple[
         dest = dest / f"dandelion-backup-{stamp}.tar.gz"
     members = _members(with_secrets)
     index = json.dumps(_paper_keys(), indent=1).encode()
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
-        for p, arc in members:
-            tar.add(p, arcname=arc, recursive=False)
-        info = tarfile.TarInfo(_INDEX)
-        info.size, info.mtime = len(index), int(time.time())
-        tar.addfile(info, io.BytesIO(index))
-    return dest, len(members)
+    # built beside `dest` and renamed over it, so a failure leaves an earlier archive as it
+    # was, and an existing file's looser permissions are not kept
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    n = 0
+    try:
+        with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+            for p, arc in members:
+                try:
+                    tar.add(p, arcname=arc, recursive=False)
+                    n += 1
+                except FileNotFoundError:        # deleted or renamed by the app meanwhile
+                    print(f"warning: {p} is gone; not in the backup", file=sys.stderr)
+            info = tarfile.TarInfo(_INDEX)
+            info.size, info.mtime = len(index), int(time.time())
+            tar.addfile(info, io.BytesIO(index))
+        os.replace(tmp, dest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return dest, n
 
 
 def _target_for(name: str) -> Path | None:
@@ -1333,7 +1408,8 @@ def _target_for(name: str) -> Path | None:
         if len(pp.parts) < 3:
             return None                          # would replace the papers dir
         return _cache_dir().joinpath(*pp.parts[2:])
-    return data_root().joinpath(*pp.parts[1:])
+    base = private_root() if _is_private_name(pp.parts[1]) else data_root()
+    return base.joinpath(*pp.parts[1:])
 
 
 def ensure_stopped() -> None:

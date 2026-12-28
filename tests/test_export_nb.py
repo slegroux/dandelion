@@ -25,10 +25,10 @@ def test_export_folder_links_resolve_and_extensions(tmp_path):
     md = export_folder(_msgs(), tmp_path / "out", "My Dialog")
     text = md.read_text()
     links = re.findall(r"!\[output\]\(([^)]+)\)", text)
-    assert [l.rsplit(".", 1)[1] for l in links] == ["png", "jpg", "svg"]
+    assert [link.rsplit(".", 1)[1] for link in links] == ["png", "jpg", "svg"]
     assert "data:" not in text
-    for l in links:
-        assert (md.parent / l).is_file()
+    for link in links:
+        assert (md.parent / link).is_file()
     assert "<svg" in (md.parent / "my_dialog_files" / "cell-2-3.svg").read_text()
     assert text.startswith(MARKER + "\n")
     assert (md.parent / "my_dialog.ipynb").is_file()
@@ -74,10 +74,11 @@ def test_to_markdown_default_is_inline_and_hook_is_used():
     m = _msgs()
     text = to_markdown(m)
     assert f"![output](data:image/png;base64,{PNG})" in text
-    assert f"![output](data:image/svg+xml;base64,{SVG})" in text
+    svg = base64.b64encode(SVG.replace("'", '"').encode()).decode()      # base64, as it says
+    assert f"![output](data:image/svg+xml;base64,{svg})" in text
     assert text == "# Title\n\n```python\nplot()\n```\n\n```\nhi\n```\n\n" + "\n\n".join(
         f"![output](data:{t};base64,{d})" for t, d in
-        [("image/png", PNG), ("image/jpeg", JPG), ("image/svg+xml", SVG)]) + "\n"
+        [("image/png", PNG), ("image/jpeg", JPG), ("image/svg+xml", svg)]) + "\n\n<b>x</b>\n"
     assert "X1" in to_markdown(m, lambda n, k, item: "X1")
 
 

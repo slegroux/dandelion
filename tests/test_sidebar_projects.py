@@ -263,3 +263,23 @@ def test_invisible_or_control_characters_rejected(backend, bad):
 def test_names_are_nfc_normalised(backend):
     name = _body(app.sidebar_new_group("cafe\u0301"))["name"]        # e + combining accent
     assert name == "caf\u00e9/untitled"
+
+
+def test_groups_json_never_names_local_only_dialogs():
+    from dandelion.client import _InMemoryBackend
+    b = _InMemoryBackend(store_key="kernel")
+    app.STATE["backend"] = b
+    for name in ("work/a", "work/secret", "hidden/deep/x", "pub"):
+        b.add(name, "x", "note")
+    groups.set_order("", ["f:hidden", "d:pub", "f:work"])
+    groups.set_order("work", ["d:secret", "d:a"])
+    groups.set_order("hidden/deep", ["d:x"])
+    groups.set_collapsed("hidden/deep", False)
+    before = groups.load()
+    app.dialog_private("work/secret")
+    app.dialog_private("hidden/deep/x")
+    shared = groups._path().read_text()
+    assert "secret" not in shared and "hidden" not in shared and "f:work" in shared
+    assert groups.load() == before                              # the arrangement is kept here
+    groups._path().write_text('{"order": {"": ["d:pub"]}, "expanded": []}')
+    assert groups.load()["order"] == {"": ["d:pub"]}            # another machine's change wins

@@ -38,15 +38,29 @@ function _showCellSpinner(id){
   ans.innerHTML = '<div class="bubble md">' + spin + '</div>';
   cell.appendChild(ans);
 }
+// A send that failed puts the text back (drafts.js calls this).
+var _lastSent = null;
+window.__restoreComposer = function(){
+  var ta = document.getElementById('composerInput');
+  if(!_lastSent || !ta || ta.value.trim()) return;
+  setMode(_lastSent.mode);
+  ta.value = _lastSent.text;
+  if(composerCM) composerCM.setValue(_lastSent.text);
+  if(window.__growComposer) window.__growComposer();
+};
 function _submitComposer(){
   if(composerCM) composerCM.save();                 // flush editor -> textarea
   var ta = document.getElementById('composerInput');
   if(!ta || !ta.value.trim()) return;
+  // htmx queues a second post and reads the form only when it goes out, by then
+  // emptied below: keep the text in the box until the first one is answered.
+  if(document.getElementById('composerForm').classList.contains('htmx-request')) return;
   var isPrompt = (document.getElementById('msgType').value === 'prompt');
   if(askHistory){ if(isPrompt) askHistory.push(ta.value); else askHistory.reset(); }
   // requestSubmit() fires the submit event so htmx posts and swaps just #stream
   // (no full-page reload). htmx serializes the form synchronously, so it's safe
   // to clear the composer right after.
+  _lastSent = {text: ta.value, mode: document.getElementById('msgType').value};
   document.getElementById('composerForm').requestSubmit();
   if(isPrompt) _showPendingSpinner();               // instant feedback until the swap lands
   ta.value = '';
@@ -160,6 +174,26 @@ window.__askComposer = function(text){
       // Shift/Cmd/Ctrl+Enter = run/send (Ask AI, Code, and Note all match).
       if(e.shiftKey || e.metaKey || e.ctrlKey){ e.preventDefault(); _submitComposer(); }
     }
+  });
+  // A message not sent yet waits for you when you come back to the dialog in this tab.
+  var store = null; try { store = window.sessionStorage; } catch(e){}
+  function draftKey(){
+    var s = document.getElementById('stream');
+    return 'dandelion_draft_' + (s ? s.getAttribute('data-dialog') : '');
+  }
+  var draft = store && store.getItem(draftKey());
+  if(draft){
+    try { draft = JSON.parse(draft); setMode(draft.mode); ta.value = draft.text;
+          if(composerCM) composerCM.setValue(draft.text); } catch(e){}
+  }
+  window.addEventListener('pagehide', function(){
+    if(!store) return;
+    try {
+      if(composerCM) composerCM.save();
+      if(ta.value.trim()) store.setItem(draftKey(), JSON.stringify(
+        {text: ta.value, mode: document.getElementById('msgType').value}));
+      else store.removeItem(draftKey());
+    } catch(e){}
   });
   if(document.getElementById('msgType').value === 'code') _initComposerCM();  // sticky Code mode
   else ta.focus();

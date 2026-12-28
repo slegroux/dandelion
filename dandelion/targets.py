@@ -1,6 +1,7 @@
 """Load and resolve SolveIt target profiles from targets.yaml."""
 from __future__ import annotations
 
+import copy
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,12 +56,19 @@ def _resolve_token(raw: dict) -> str:
     return os.environ.get("SOLVEIT_TOKEN", "dummy")
 
 
+_CONFIG: dict = {}                           # the last config read, by path and time
+
+
 def load_config(path: str | os.PathLike | None = None) -> dict:
     cfg_path = _config_path(path)
     if not cfg_path.exists():
         raise FileNotFoundError(f"No target config at {cfg_path}")
-    with open(cfg_path) as f:
-        return yaml.safe_load(f)
+    st = cfg_path.stat()
+    key = (str(cfg_path), st.st_mtime_ns, st.st_size)
+    if _CONFIG.get("key") != key:            # rendering asks for it once per AI answer
+        with open(cfg_path, encoding="utf-8") as f:
+            _CONFIG.update(cfg=yaml.safe_load(f), key=key)
+    return copy.deepcopy(_CONFIG["cfg"])
 
 
 def list_targets(path: str | os.PathLike | None = None) -> list[str]:

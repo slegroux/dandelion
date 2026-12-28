@@ -65,6 +65,18 @@ def test_stream(dialog):
         time.sleep(0.05)
 
 
+def test_output_goes_to_its_own_dialog(dialog):
+    other = dialog + "-b"
+    a = ks.exec_start(dialog, "!sleep 0.5; echo from-a")
+    b = ks.exec_start(other, "import time; time.sleep(1.5)")   # started last, still running
+    deadline = time.time() + 10
+    while time.time() < deadline and not (
+            ks.exec_poll(dialog, a)["done"] and ks.exec_poll(other, b)["done"]):
+        time.sleep(0.05)
+    assert ks.exec_poll(dialog, a)["output"] == "from-a"
+    assert ks.exec_poll(other, b)["output"] == ""
+
+
 def _stop_and_check(dialog, cmd):
     rid = ks.exec_start(dialog, cmd)
     pid = None

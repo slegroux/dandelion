@@ -53,15 +53,15 @@ def test_token_from_env(monkeypatch):
 def test_models_and_default():
     ids = [m["id"] for m in targets.list_models()]
     assert ids == [
-        "codex-gpt-5.5-high", "codex-gpt-5.5-xhigh", "codex-gpt-5.6-luna-low",
+        "codex-default-high", "codex-default-xhigh", "codex-gpt-5.6-luna-low",
         "claude-fable-low", "claude-fable-medium", "claude-fable-high",
         "claude-fable-xhigh", "claude-fable-max",
         "claude-sonnet-low", "claude-sonnet-medium", "claude-sonnet-high",
         "claude-sonnet-xhigh", "claude-sonnet-max",
         "claude-opus-low", "claude-opus-medium", "claude-opus-high",
         "claude-opus-xhigh", "claude-opus-max",
-        "claude", "glm"]
-    assert targets.default_model() == "codex-gpt-5.5-high"
+        "claude", "claude-api-opus", "claude-api-fable", "glm"]
+    assert targets.default_model() == "codex-default-high"
 
 
 def test_unknown_target_raises():
@@ -305,17 +305,17 @@ def test_fallback_model_is_cli_not_api():
     from unittest.mock import patch
     from dandelion.client import _fallback_model
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
-        assert _fallback_model() == "codex-gpt-5.5-high"
+        assert _fallback_model() == "codex-default-high"
 
 
 def test_model_label_resolves_id_to_friendly_name():
     from unittest.mock import patch
     import dandelion.app as app
-    assert app._model_label("codex-gpt-5.5-high") == "Codex · GPT-5.5 high"
+    assert app._model_label("codex-default-high") == "Codex · default model, high"
     assert app._model_label("claude-opus-high") == "Claude · Opus high"
-    assert app._model_label("claude") == "Claude API"
+    assert app._model_label("claude") == "Claude API · Sonnet 5.6"
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
-        assert app._model_label(None) == "Codex · GPT-5.5 high"  # model-less -> default label
+        assert app._model_label(None) == "Codex · default model, high"  # model-less -> default label
     assert app._model_label("nope") == "nope"            # unknown id passes through
 
 
@@ -335,7 +335,7 @@ def test_kernel_prompt_without_model_routes_to_cli_default():
     with patch("dandelion.codex_cli.codex_bin", return_value="/bin/codex"):
         b.exec("d", "_x")                                # codex present -> codex default
     assert sent["path"] == "/prompt"
-    assert sent["body"]["model"] == "codex-gpt-5.5-high"  # not a provider API path
+    assert sent["body"]["model"] == "codex-default-high"  # not a provider API path
 
 
 def test_set_type_converts_and_clears_stale_output():
@@ -811,7 +811,7 @@ def test_claude_cli_fresh_session_sends_full_context(monkeypatch):
     assert cmd[cmd.index("--setting-sources") + 1] == "project"
     assert cc.CLI_SESSIONS["cli/d1"] == {
         "id": "sid-1", "sent": "<code>x=1</code>", "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "what is x?"}
 
 
 def test_claude_cli_appended_cells_resume_with_only_the_delta(monkeypatch):
@@ -847,7 +847,7 @@ def test_claude_cli_edit_above_starts_a_fresh_session(monkeypatch):
     assert "--session-id" in cmd and "--resume" not in cmd      # reset, not resumed
     assert cc.CLI_SESSIONS["cli/d3"] == {
         "id": "sid-new", "sent": edited, "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "q"}
 
 
 # ---- AI modes (learning / concise / standard personas) ---------------------
@@ -1081,7 +1081,7 @@ def test_codex_cli_builds_read_only_exec_prompt(monkeypatch):
     assert "--ephemeral" not in cmd
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "--skip-git-repo-check" in cmd
-    assert cmd[cmd.index("--model") + 1] == "gpt-5.5"
+    assert "--model" not in cmd            # Codex picks its recommended model
     assert 'model_reasoning_effort="high"' in cmd
     assert "MODE — Concise" in cmd[-1]
     assert "<code>x=1</code>" in cmd[-1]
@@ -1095,10 +1095,24 @@ def test_codex_cli_selected_model_maps_to_cli_flags(monkeypatch):
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
 
-    cmd = cx._build_cmd("codex/d", "hi", model="codex-gpt-5.5-xhigh")
+    cmd = cx._build_cmd("codex/d", "hi", model="codex-default-xhigh")
 
-    assert cmd[cmd.index("--model") + 1] == "gpt-5.5"
+    assert "--model" not in cmd            # Codex picks its recommended model
     assert 'model_reasoning_effort="xhigh"' in cmd
+
+
+def test_retired_codex_model_runs_on_the_default_and_keeps_its_label(monkeypatch):
+    import dandelion.app as app
+    import dandelion.codex_cli as cx
+    monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
+    monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
+
+    cmd = cx._build_cmd("codex/retired", "hi", model="codex-gpt-5.5-xhigh")
+
+    assert "--model" not in cmd and "gpt-5.5" not in cmd
+    assert 'model_reasoning_effort="xhigh"' in cmd
+    assert app._model_label("codex-gpt-5.5-high") == "Codex · GPT-5.5 high"
+    assert "codex-gpt-5.5-high" not in [m["id"] for m in app.list_models()]
 
 
 def test_codex_cli_env_model_override_fallback(monkeypatch):
@@ -1138,7 +1152,7 @@ def test_codex_cli_resume_edit_previous_cell_reminds_tool_use(monkeypatch):
     context = '<code n="1" id="_prev">x = 1</code>'
     cx.CODEX_SESSIONS["codex/edit-prev"] = {
         "id": "thread-9", "sent": context, "mode": None,
-        "model": "gpt-5.5", "effort": "high", "tools": True, "version": 1}
+        "model": None, "effort": "high", "tools": True, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "1")
@@ -1189,14 +1203,14 @@ def test_codex_cli_records_session_after_success(monkeypatch):
     assert "resume" not in cmd
     assert cx.CODEX_SESSIONS["codex/s1"] == {
         "id": "thread-1", "sent": "<code>x=1</code>", "mode": "concise",
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": None, "effort": "high", "tools": False, "version": 1, "asked": "q"}
 
 
 def test_codex_cli_appended_cells_resume_with_delta(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s2"] = {
         "id": "thread-9", "sent": "<code>x=1</code>", "mode": None,
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": None, "effort": "high", "tools": False, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
@@ -1219,7 +1233,7 @@ def test_codex_cli_edit_above_starts_fresh_session(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s3"] = {
         "id": "thread-old", "sent": "<code>x=1</code>\n<code>y=2</code>",
-        "mode": None, "model": "gpt-5.5", "effort": "high", "tools": False,
+        "mode": None, "model": None, "effort": "high", "tools": False,
         "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
@@ -1240,7 +1254,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
     import dandelion.codex_cli as cx
     cx.CODEX_SESSIONS["codex/s4"] = {
         "id": "thread-old", "sent": "<code>x=1</code>", "mode": "learning",
-        "model": "gpt-5.5", "effort": "high", "tools": False, "version": 1}
+        "model": None, "effort": "high", "tools": False, "version": 1}
     monkeypatch.setattr(cx, "codex_bin", lambda: "/usr/bin/codex")
     monkeypatch.setenv("DANDELION_CELL_TOOLS", "0")
     monkeypatch.delenv("DANDELION_CODEX_CLI_MODEL", raising=False)
@@ -1251,7 +1265,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
 
     cx.CODEX_SESSIONS["codex/s4"]["mode"] = "standard"
     cmd = cx._build_cmd("codex/s4", "q", context="<code>x=1</code>\n<code>y=2</code>",
-                        mode="standard", model="codex-gpt-5.5-xhigh")
+                        mode="standard", model="codex-default-xhigh")
     assert cmd[:2] == ["/usr/bin/codex", "exec"] and "resume" not in cmd
 
     cx.CODEX_SESSIONS["codex/s4"]["effort"] = "xhigh"
@@ -1259,7 +1273,7 @@ def test_codex_cli_mode_model_or_tools_change_forces_fresh(monkeypatch):
     monkeypatch.setenv("DANDELION_APP_URL", "http://127.0.0.1:8000")
     monkeypatch.setenv("DANDELION_MCP_TOKEN", "tok")
     cmd = cx._build_cmd("codex/s4", "q", context="<code>x=1</code>\n<code>y=2</code>",
-                        mode="standard", model="codex-gpt-5.5-xhigh")
+                        mode="standard", model="codex-default-xhigh")
     assert cmd[:2] == ["/usr/bin/codex", "exec"] and "resume" not in cmd
 
 
@@ -1272,7 +1286,7 @@ def test_run_prompt_routes_codex_cli_to_the_module(monkeypatch):
     monkeypatch.setattr(cx, "_run_cli",
                         lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "routed", "stderr": ""})())
 
-    assert ks.run_prompt("codex/route", "q", "codex-gpt-5.5-high", context="c") == "routed"
+    assert ks.run_prompt("codex/route", "q", "codex-default-high", context="c") == "routed"
 
 
 def test_run_prompt_routes_codex_prefix_models_to_cli(monkeypatch):
@@ -1331,7 +1345,7 @@ def test_claude_cli_stream_yields_deltas_and_records_session(monkeypatch):
     assert "stream-json" in cmd and "--session-id" in cmd   # streaming, fresh session
     assert cc.CLI_SESSIONS["cli/s1"] == {
         "id": "sid-s1", "sent": "<code>x=1</code>", "mode": None,
-        "model": None, "effort": None, "sent_images": [], "sent_notes": []}
+        "model": None, "effort": None, "sent_images": [], "sent_notes": [], "asked": "hi?"}
 
 
 def test_claude_cli_stream_resumes_on_append(monkeypatch):
@@ -1570,6 +1584,7 @@ def test_stream_path_resolves_injection_before_reaching_ai(monkeypatch):
         return iter(())                                    # no tokens
     monkeypatch.setattr(app, "stream_claude", fake_stream)
     monkeypatch.setitem(app.STATE, "backend", b)
+    app._set_pending_stream("inj/stream", m.id)
 
     resp = app.stream_answer("inj/stream", m.id)
     async def drain():
@@ -1753,9 +1768,9 @@ def test_send_prompt_with_codex_cli_defers_to_stream():
     app.STATE["dialog"] = "stream/codex-send"
     app.STATE["backend"].messages("stream/codex-send")
     app.STATE["pending_stream"] = None
-    app.send(content="hello?", msg_type="prompt", model="codex-gpt-5.5-high")
+    app.send(content="hello?", msg_type="prompt", model="codex-default-high")
     m = app.STATE["backend"].messages("stream/codex-send")[-1]
-    assert m.model == "codex-gpt-5.5-high"
+    assert m.model == "codex-default-high"
     assert m.output == ""
     assert app.STATE["pending_stream"] == ("stream/codex-send", m.id)
     app.STATE["pending_stream"] = None
@@ -1813,7 +1828,7 @@ def test_stream_route_uses_codex_streamer(monkeypatch):
     app.STATE["dialog"] = "stream/codex-route"
     b = app.STATE["backend"]
     b.messages("stream/codex-route")
-    m = b.add("stream/codex-route", "add x and y?", "prompt", model="codex-gpt-5.5-high")
+    m = b.add("stream/codex-route", "add x and y?", "prompt", model="codex-default-high")
     app.STATE["pending_stream"] = ("stream/codex-route", m.id)
     monkeypatch.setattr(app, "stream_codex", lambda d, c, ctx, model=None, mode=None: iter(["C", "X"]))
 
@@ -1891,7 +1906,8 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))
     from dandelion.client import _load_dialogs, _save_dialogs, Msg
 
-    (tmp_path / "dialogs-kernel.private").write_text("paper/private-ap\n")
+    from dandelion.client import _dir_path, _write_private_dialogs
+    _write_private_dialogs("kernel", {"paper/private-ap"})
     _save_dialogs("kernel", {
         "paper/private-ap": [Msg("m1", "note", "private")],
         "paper/public": [Msg("m2", "note", "public")],
@@ -1899,7 +1915,7 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
 
     from dandelion.client import _read_dir
     assert list(_read_dir(tmp_path / "dialogs-kernel.d")) == ["paper/public"]
-    assert list(_read_dir(tmp_path / "dialogs-kernel.local.d")) == ["paper/private-ap"]
+    assert list(_read_dir(_dir_path("kernel", True))) == ["paper/private-ap"]
     loaded = _load_dialogs("kernel")
     assert loaded["paper/private-ap"][0].content == "private"
     assert loaded["paper/public"][0].content == "public"
@@ -2988,6 +3004,139 @@ def test_internal_cell_insert_after():
     assert [c.content for c in bk.messages(d)] == ["first", "second", "third"]
 
 
+def _prompt_with_answer(bk, d, question="q?", answer="old answer"):
+    m = bk.add(d, question, "prompt")
+    bk.update_output(d, m.id, answer)
+    return m
+
+
+def test_internal_cell_update_output_edits_prompt_answer():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/out"; bk.messages(d)
+    m = _prompt_with_answer(bk, d)
+    app.STATE["cells_dirty"] = False
+    r = client.post("/internal/cell/update",
+                    data={"dialog": d, "id": m.id, "content": "new answer",
+                          "field": "output", "tok": tok})
+    assert r.json()["ok"] is True
+    cell = bk.messages(d)[-1]
+    assert cell.output == "new answer" and cell.content == "q?"   # question untouched
+    assert app.STATE["cells_dirty"] is True
+
+
+def test_internal_str_replace_output_edits_answer():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/outsr"; bk.messages(d)
+    m = _prompt_with_answer(bk, d, answer="graph A\ngraph B")
+    dup = client.post("/internal/cell/str_replace",       # unique-match rule applies
+                      data={"dialog": d, "id": m.id, "old": "graph", "new": "x",
+                            "field": "output", "tok": tok})
+    assert dup.status_code == 400 and "unique" in dup.json()["error"]
+    assert bk.messages(d)[-1].output == "graph A\ngraph B"
+    r = client.post("/internal/cell/str_replace",
+                    data={"dialog": d, "id": m.id, "old": "graph A", "new": "schemdraw",
+                          "field": "output", "tok": tok})
+    assert r.json()["ok"] is True
+    assert bk.messages(d)[-1].output == "schemdraw\ngraph B"
+
+
+def test_internal_output_edit_refused_for_code_cell():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/outcode"; bk.messages(d)
+    m = bk.add(d, "x = 1", "code")
+    for path, extra in (("update", {"content": "z"}), ("str_replace", {"old": "x", "new": "y"})):
+        r = client.post(f"/internal/cell/{path}",
+                        data={"dialog": d, "id": m.id, "field": "output", "tok": tok, **extra})
+        assert r.status_code == 400 and "prompt" in r.json()["error"]
+    assert bk.messages(d)[-1].output in ("", None)
+
+
+def test_internal_output_edit_refused_while_streaming():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/outstream"; bk.messages(d)
+    m = _prompt_with_answer(bk, d)
+    prev = app.STATE.get("pending_stream")
+    app.STATE["pending_stream"] = (d, m.id)
+    try:
+        for path, extra in (("update", {"content": "z"}), ("str_replace", {"old": "old", "new": "n"})):
+            r = client.post(f"/internal/cell/{path}",
+                            data={"dialog": d, "id": m.id, "field": "output", "tok": tok, **extra})
+            assert r.status_code == 400 and "streaming" in r.json()["error"]
+        assert bk.messages(d)[-1].output == "old answer"
+        # the same cell's SOURCE is still editable; only the answer is protected
+        ok = client.post("/internal/cell/update",
+                         data={"dialog": d, "id": m.id, "content": "q2?", "tok": tok})
+        assert ok.json()["ok"] is True
+    finally:
+        app.STATE["pending_stream"] = prev
+
+
+def test_internal_output_edit_refused_for_overlapping_live_stream():
+    # pending_stream names only the LATEST send; an earlier answer still streaming
+    # must stay protected, also when no page follows it.
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/outlive"; bk.messages(d)
+    a = _prompt_with_answer(bk, d)
+    b = _prompt_with_answer(bk, d, question="q2?")
+    prev = app.STATE.get("pending_stream")
+    app.STATE["pending_stream"] = (d, b.id)
+    app._ANSWERS[(d, a.id)] = app._Answer(("q?", None))
+    try:
+        r = client.post("/internal/cell/update",
+                        data={"dialog": d, "id": a.id, "content": "z", "field": "output", "tok": tok})
+        assert r.status_code == 400 and "streaming" in r.json()["error"]
+        assert bk.messages(d)[-2].output == "old answer"
+    finally:
+        del app._ANSWERS[(d, a.id)]
+        app.STATE["pending_stream"] = prev
+    ok = client.post("/internal/cell/update",           # once the stream is over, editable
+                     data={"dialog": d, "id": a.id, "content": "z", "field": "output", "tok": tok})
+    assert ok.json()["ok"] is True
+
+
+def test_internal_output_edit_refused_without_update_output_backend():
+    app, client, tok = _mcp_client()
+    real = app.STATE["backend"]; d = "mcp/outnobk"; real.messages(d)
+    m = _prompt_with_answer(real, d)
+
+    class NoOutputBackend:                               # has update, lacks update_output
+        messages = staticmethod(real.messages)
+        update = staticmethod(real.update)
+    app.STATE["backend"] = NoOutputBackend()
+    try:
+        r = client.post("/internal/cell/update",
+                        data={"dialog": d, "id": m.id, "content": "z", "field": "output", "tok": tok})
+        assert r.status_code == 400 and "can't edit" in r.json()["error"]
+    finally:
+        app.STATE["backend"] = real
+    assert real.messages(d)[-1].output == "old answer"
+
+
+def test_internal_cell_edit_bad_field_rejected():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/badfield"; bk.messages(d)
+    m = bk.add(d, "keep", "code")
+    for path, extra in (("update", {"content": "z"}), ("str_replace", {"old": "keep", "new": "z"})):
+        r = client.post(f"/internal/cell/{path}",
+                        data={"dialog": d, "id": m.id, "field": "bogus", "tok": tok, **extra})
+        assert r.status_code == 400 and "field" in r.json()["error"]
+    assert bk.messages(d)[-1].content == "keep"
+
+
+def test_internal_cell_edit_default_field_still_edits_content():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/deffield"; bk.messages(d)
+    m = _prompt_with_answer(bk, d, question="old q")
+    r = client.post("/internal/cell/update",
+                    data={"dialog": d, "id": m.id, "content": "new q", "tok": tok})
+    assert r.json()["ok"] is True
+    cell = bk.messages(d)[-1]
+    assert cell.content == "new q"
+    r = client.post("/internal/cell/str_replace",
+                    data={"dialog": d, "id": m.id, "old": "new", "new": "newer", "tok": tok})
+    assert r.json()["ok"] is True and bk.messages(d)[-1].content == "newer q"
+
+
 def test_cells_dirty_mark_during_stream_survives_to_consume():
     """The stream generator resets cells_dirty at the start of a turn; an MCP cell
     edit on another thread mid-turn must still be seen by the end-of-turn consume."""
@@ -3065,6 +3214,49 @@ def test_mcp_read_cell_unknown_id_raises(monkeypatch):
     monkeypatch.setattr(mc, "_request", lambda *a, **k: {"ok": True, "cells": []})
     with pytest.raises(RuntimeError):
         mc._call_tool("read_cell", {"cell_id": "nope"})
+
+
+def test_mcp_field_output_is_forwarded(monkeypatch):
+    import server.mcp_cells as mc
+    calls = []
+    monkeypatch.setattr(mc, "_request", lambda m, p, params: calls.append((p, params)) or {"ok": True})
+    mc._call_tool("update_cell", {"cell_id": "_a", "content": "ans", "field": "output"})
+    assert calls[-1] == ("/internal/cell/update",
+                         {"id": "_a", "content": "ans", "field": "output"})
+    mc._call_tool("str_replace", {"cell_id": "_a", "old_str": "a", "new_str": "b", "field": "output"})
+    assert calls[-1][0] == "/internal/cell/str_replace" and calls[-1][1]["field"] == "output"
+    mc._call_tool("update_cell", {"cell_id": "_a", "content": "src"})   # omitted -> content
+    assert calls[-1][1]["field"] == "content"
+
+
+def test_mcp_field_enum_on_edit_and_read_tools():
+    import server.mcp_cells as mc
+    by_name = {t["name"]: t for t in mc.TOOLS}
+    for name in ("update_cell", "str_replace", "read_cell"):
+        prop = by_name[name]["inputSchema"]["properties"]["field"]
+        assert prop["enum"] == ["content", "output"] and prop["default"] == "content"
+        assert "field" not in by_name[name]["inputSchema"]["required"]
+
+
+def test_mcp_cell_block_shows_prompt_answer_only_for_prompts():
+    import server.mcp_cells as mc
+    p = mc._cell_block(1, {"id": "_p", "type": "prompt", "content": "why?", "output": "because"})
+    assert "why?" in p and "--- answer ---\nbecause" in p
+    c = mc._cell_block(2, {"id": "_c", "type": "code", "content": "x=1", "output": "stdout"})
+    assert "answer" not in c and "stdout" not in c
+    empty = mc._cell_block(3, {"id": "_e", "type": "prompt", "content": "q", "output": ""})
+    assert "answer" not in empty
+
+
+def test_mcp_answer_truncates_in_list_but_read_cell_output_is_full(monkeypatch):
+    import server.mcp_cells as mc
+    big = "A" * (mc._LIST_CELL_CAP + 500)
+    cells = [{"id": "_p", "type": "prompt", "content": "short q", "output": big}]
+    monkeypatch.setattr(mc, "_request", lambda *a, **k: {"ok": True, "cells": cells})
+    listed = mc._call_tool("list_cells", {})
+    assert "short q" in listed and big not in listed
+    assert "…(truncated" in listed and 'field="output"' in listed   # hint points at read_cell
+    assert mc._call_tool("read_cell", {"cell_id": "_p", "field": "output"}) == big
 
 
 def test_mcp_read_cell_is_allowed_for_both_clis():
@@ -3184,13 +3376,14 @@ def test_complete_code_never_raises_on_bad_input():
     assert isinstance(complete_code("cmpl/empty", "", 1, 0), list)   # no crash
 
 
-def test_complete_route_forwards_to_backend():
+def test_complete_route_forwards_to_backend(monkeypatch):
     import dandelion.app as app
     from starlette.testclient import TestClient
     class FakeKernel:
         def complete(self, dialog, code, line, col):
             return [{"name": "arange", "type": "function"}]
-    app.STATE["backend"] = FakeKernel(); app.STATE["dialog"] = "d"
+    monkeypatch.setitem(app.STATE, "backend", FakeKernel())    # put back afterwards
+    monkeypatch.setitem(app.STATE, "dialog", "d")
     r = TestClient(app.app).post("/complete", data={"code": "np.ar", "line": 1, "col": 5})
     assert r.json()["completions"][0]["name"] == "arange"
 
@@ -3747,3 +3940,49 @@ def test_library_use_button_kernel_only(tmp_path, monkeypatch):
     libraries.add("mylib", path=str(tmp_path / "mylib"))
     monkeypatch.setitem(app.STATE, "backend", MockBackend())   # no add_syspath
     assert "Use in kernel" not in to_xml(app.LibrariesPage())
+
+
+def test_ai_edited_answer_shows_badge_until_user_saves():
+    from fasthtml.common import to_xml
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/badge"; bk.messages(d)
+    app.STATE["dialog"] = d
+    m = _prompt_with_answer(bk, d)
+    assert "edited by AI" not in to_xml(app._answer_view(m))
+    r = client.post("/internal/cell/update",
+                    data={"dialog": d, "id": m.id, "content": "new answer",
+                          "field": "output", "tok": tok})
+    assert r.json()["ok"] is True
+    assert "edited by AI" in to_xml(app._answer_view(bk.messages(d)[-1]))
+    app.cell_answer_save(id=m.id, output="mine")          # the user's own edit clears it
+    assert "edited by AI" not in to_xml(app._answer_view(bk.messages(d)[-1]))
+
+
+def test_ai_edited_badge_not_set_for_content_edit_and_cleared_by_reask():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/badge2"; bk.messages(d)
+    app.STATE["dialog"] = d
+    m = _prompt_with_answer(bk, d, answer="graph A")
+    client.post("/internal/cell/update",
+                data={"dialog": d, "id": m.id, "content": "q2?", "tok": tok})
+    assert not app._ai_edited(m)                    # question edits don't mark
+    bk.update_output(d, m.id, "graph A")                  # a question edit may clear the answer
+    client.post("/internal/cell/str_replace",
+                data={"dialog": d, "id": m.id, "old": "graph A", "new": "B",
+                      "field": "output", "tok": tok})
+    assert app._ai_edited(m)
+    app._set_pending_stream(d, m.id)                      # re-ask replaces the answer
+    assert not app._ai_edited(m)
+    app.STATE["pending_stream"] = None
+
+
+def test_ai_edited_badge_cleared_by_non_streaming_reask():
+    app, client, tok = _mcp_client()
+    bk = app.STATE["backend"]; d = "mcp/badge3"; bk.messages(d)
+    app.STATE["dialog"] = d
+    m = _prompt_with_answer(bk, d)
+    client.post("/internal/cell/update",
+                data={"dialog": d, "id": m.id, "content": "edited", "field": "output", "tok": tok})
+    assert app._ai_edited(m)
+    app.cell_exec(id=m.id)                                # mock backend: no streaming path
+    assert not app._ai_edited(m)

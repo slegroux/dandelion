@@ -20,6 +20,8 @@ just test                      # run the suite  (== uv run pytest -q)
 uv run pytest tests/test_review_backend.py            # single file
 uv run pytest tests/test_review_backend.py -k budget  # single test by name
 just lint                      # lint  (== uv run ruff check)
+uv run --with playwright --with matplotlib --with pandas --with jedi \
+    python scripts/browser_walk.py    # press the buttons in a real browser (CI does too)
 just dev                       # kernel (:5055) + UI (:8000) in foreground, Ctrl+C stops both
 just start [reload]            # same, backgrounded; `just stop` to kill; `reload` auto-restarts UI on edits
 just doctor                    # diagnose the kernel target (DNS/port/token/route)
@@ -38,11 +40,15 @@ subsystem they harden (backend, kernel, app, audio, recall, scaffold, s1/s5/s6�
 
 Three layers, each swappable:
 
-**UI** — `dandelion/app.py` (~3200 lines, the bulk of the app) is a single FastHTML
+**UI** — `dandelion/app.py` (~4700 lines, the bulk of the app) is a single FastHTML
 server. Cells render server-side (mistune for markdown, Pygments for code — offline,
 no CDN); interactions swap only the conversation via htmx, never a full reload.
 Client-side behavior lives in `dandelion/static/js/*` (thin, vendored libs in
-`static/vendor/`, no build step). `dandelion/cli.py` is the `dandelion` entry point
+`static/vendor/`, no build step). Which dialog a request acts on comes from the
+address of the page that sent it (`/open?dialog=…`, bound per request in `_SessionScope`;
+the cookie is only the fallback), so read it with `cur("dialog")`, never from `STATE`.
+`static/js/drafts.js` carries open cell editors across every `#stream` swap: a new action
+that uses a cell's source must be listed there (`TAKES`/`NEEDS`) and accept `draft`. `dandelion/cli.py` is the `dandelion` entry point
 (`targets` / `doctor` / `up` / `serve` / `library build` / `blog build`).
 
 **Client / backends** — `dandelion/client.py` wraps the notion of a "backend" behind
@@ -100,6 +106,11 @@ path through `data_root()`; don't add a second path rule.
 - **Portable, not synced:** `just backup [dir]` / `dandelion backup` packs it all into
   one 0600 `.tar.gz` (API keys only with `--with-secrets`); `just restore <file>`
   unpacks on a new install and re-keys paper caches (their keys embed absolute paths).
+- Dialogs marked "keep local only" (and any list of their names) go in
+  `datadir.private_root()`, never in a chosen data folder, which may sync. A name in the
+  local-only store is local-only even if the `.private` list is lost.
+- A run or an AI answer saves through `backend.store_result()`, which finds the cell in
+  the current backend and drops the result if the cell's text changed meanwhile.
 - `data/` is the old in-repo location: fully gitignored. `dandelion serve` moves
   anything there into the root once, never overwriting, and ignores a stale
   `DANDELION_DATA` that still points into the repo.

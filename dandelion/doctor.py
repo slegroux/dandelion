@@ -54,6 +54,8 @@ def check_test_route(t: Target) -> Check:
         return False, "AUTH", f"HTTP {e.code} from /test_route"
     except urllib.error.URLError as e:
         return False, "AUTH", f"no response: {e.reason}"
+    except OSError as e:                         # reset or timed out while answering
+        return False, "AUTH", f"no response: {e}"
 
 
 def run_checks(t: Target) -> list[Check]:

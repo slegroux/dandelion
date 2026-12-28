@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import socket
 import subprocess
+import sys
+import threading
 import time
 from contextlib import closing
 
@@ -17,7 +19,17 @@ from .targets import Target
 def port_open(host: str, port: int, timeout: float = 1.0) -> bool:
     with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
         s.settimeout(timeout)
-        return s.connect_ex((host, port)) == 0
+        try:
+            return s.connect_ex((host, port)) == 0
+        except OSError:                          # the name doesn't resolve
+            return False
+
+
+def _drain(stream) -> None:
+    """Pass ssh's messages on for as long as it runs. Left unread, the pipe fills up
+    (one line per refused connection) and ssh, and the tunnel with it, stops."""
+    for line in iter(stream.readline, b""):
+        sys.stderr.write(line.decode(errors="replace"))
 
 
 def _start_remote_server(t: Target) -> None:
@@ -58,7 +70,7 @@ def open_tunnel(t: Target, wait: float = 8.0) -> subprocess.Popen:
         "-L", f"{ssh.local_port}:127.0.0.1:{ssh.remote_port}",
         ssh.host,
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     deadline = time.time() + wait
     while time.time() < deadline:
@@ -66,6 +78,8 @@ def open_tunnel(t: Target, wait: float = 8.0) -> subprocess.Popen:
             err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
             raise RuntimeError(f"SSH tunnel exited early:\n{err.strip()}")
         if port_open("127.0.0.1", ssh.local_port):
+            if proc.stderr:
+                threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
             return proc
         time.sleep(0.3)
 

@@ -21,19 +21,30 @@ from dataclasses import dataclass
 from .claude_cli import (
     _CELL_EDIT_TURN_REMINDER,
     _DIAGRAM_GUIDANCE,
+    _errors,
     _TOOLS_GUIDANCE,
+    _question_kept,
     _wants_cell_edit,
     _wants_diagram,
     system,
 )
 
 
+# A None model passes no --model, so Codex uses the one it recommends for the account
+# (or the user's own config). A version named here breaks when OpenAI retires it.
 _CODEX_MODEL_CONFIG = {
-    "codex-gpt-5.5-high": ("gpt-5.5", "high"),
-    "codex-gpt-5.5-xhigh": ("gpt-5.5", "xhigh"),
+    "codex-default-high": (None, "high"),
+    "codex-default-xhigh": (None, "xhigh"),
+    # Retired from Codex for ChatGPT sign-in on 2026-10-14. Saved cells and custom
+    # target files may still name them: run those on the default model instead.
+    "codex-gpt-5.5-high": (None, "high"),
+    "codex-gpt-5.5-xhigh": (None, "xhigh"),
     "codex-gpt-5.6-luna-low": ("gpt-5.6-luna", "low"),
 }
 CLI_MODELS = set(_CODEX_MODEL_CONFIG)
+# Out of the picker, but answers they wrote keep their name.
+RETIRED_LABELS = {"codex-gpt-5.5-high": "Codex · GPT-5.5 high",
+                  "codex-gpt-5.5-xhigh": "Codex · GPT-5.5 xhigh"}
 
 MISSING = ("[Codex CLI: the `codex` binary isn't on PATH. Install Codex CLI "
            "and run `codex` once to sign in/configure it.]")
@@ -142,7 +153,7 @@ def _prompt(content: str, context: str = "", mode: str | None = None,
 
 def _toml(value: object) -> str:
     """Enough TOML literal formatting for codex -c values used here."""
-    return json.dumps(value)
+    return json.dumps(value, ensure_ascii=False)     # TOML has no surrogate-pair escapes
 
 
 def _mcp_overrides(dialog: str) -> list[str]:
@@ -171,14 +182,14 @@ def _mcp_overrides(dialog: str) -> list[str]:
     return out
 
 
-def _model_config(model_id: str | None) -> tuple[str, str] | tuple[None, None]:
+def _model_config(model_id: str | None) -> tuple[str | None, str]:
     """Map Dandelion model ids to concrete Codex CLI model + reasoning flags."""
     if model_id in _CODEX_MODEL_CONFIG:
         return _CODEX_MODEL_CONFIG[model_id]
     env = os.environ.get("DANDELION_CODEX_CLI_MODEL")
     if env:
         return env, os.environ.get("DANDELION_CODEX_CLI_REASONING", "high")
-    return _CODEX_MODEL_CONFIG["codex-gpt-5.5-high"]
+    return _CODEX_MODEL_CONFIG["codex-default-high"]
 
 
 def _session_ok(st: dict | None, context: str, mode: str | None,
@@ -186,6 +197,7 @@ def _session_ok(st: dict | None, context: str, mode: str | None,
     return bool(
         st
         and context.startswith(st.get("sent", ""))
+        and _question_kept(st, context)
         and st.get("mode") == mode
         and st.get("model") == model
         and st.get("effort") == effort
@@ -286,8 +298,12 @@ def _run_cli(cmd, cwd, env, timeout):
 def _popen(cmd, cwd, env):
     """Streaming subprocess.Popen (one place for tests to patch)."""
     import subprocess
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            stdin=subprocess.DEVNULL, text=True, bufsize=1, cwd=cwd, env=env)
+    import tempfile
+    err = tempfile.TemporaryFile()          # not a pipe: nobody reads it while this runs
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
+                         stdin=subprocess.DEVNULL, text=True, bufsize=1, cwd=cwd, env=env)
+    p.errors = err
+    return p
 
 
 def _event_text(ev: dict) -> str:
@@ -313,7 +329,7 @@ def _session_id_from_event(ev: dict) -> str | None:
     return None
 
 
-def _record_session(dialog: str, info: _Cmd, session_id: str | None) -> None:
+def _record_session(dialog: str, info: _Cmd, session_id: str | None, asked: str) -> None:
     sid = session_id or info.session_id
     if not sid:
         return
@@ -325,6 +341,7 @@ def _record_session(dialog: str, info: _Cmd, session_id: str | None) -> None:
         "effort": info.effort,
         "tools": info.tools,
         "version": _SESSION_VERSION,
+        "asked": asked,
     }
 
 
@@ -342,6 +359,14 @@ def rename(old: str, new: str) -> None:
 def call(dialog: str, content: str, context: str = "", model: str | None = None,
          mode: str | None = None) -> str:
     """Run one non-streaming Codex CLI turn and return the final stdout text."""
+    before = CODEX_SESSIONS.get(dialog)
+    out = _call(dialog, content, context, model, mode)
+    if before is not None and CODEX_SESSIONS.get(dialog) is before:
+        CODEX_SESSIONS.pop(dialog, None)    # failed turn: the next one starts fresh
+    return out
+
+
+def _call(dialog, content, context, model, mode) -> str:
     info = _build_cmd_info(dialog, content, context, mode, stream=True, model_id=model)
     if info is None:
         return MISSING
@@ -370,15 +395,16 @@ def call(dialog: str, content: str, context: str = "", model: str | None = None,
             last_text = text
 
     if saw_json:
-        _record_session(dialog, info, session_id)
+        _record_session(dialog, info, session_id, content)
         return last_text.strip() or "[Codex CLI: empty response]"
-    _record_session(dialog, info, session_id)
+    _record_session(dialog, info, session_id, content)
     return (r.stdout or "").strip() or "[Codex CLI: empty response]"
 
 
 def stream(dialog: str, content: str, context: str = "", model: str | None = None,
-           mode: str | None = None, image_note: str = ""):
-    """Yield Codex CLI assistant text as it appears in `codex exec --json` output."""
+           mode: str | None = None, image_note: str = "", asked: str | None = None):
+    """Yield Codex CLI assistant text as it appears in `codex exec --json` output.
+    `asked` is the question as its cell has it, when `content` differs (injected values)."""
     info = _build_cmd_info(dialog, content, context, mode, stream=True, model_id=model,
                            image_note=image_note)
     if info is None:
@@ -414,8 +440,8 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
                 continue
             if text.startswith(last_text):
                 delta = text[len(last_text):]
-            else:
-                delta = text
+            else:                                    # another message: a new paragraph
+                delta = f"\n\n{text}" if got_any else text
             last_text = text
             if delta:
                 got_any = True
@@ -427,9 +453,11 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
         returncode = getattr(p, "returncode", 0)
         if not got_any and returncode:
             terminal_error = True
-            yield f"[Codex CLI error: exit {p.returncode}]"
+            yield f"[Codex CLI error: {_errors(p) or f'exit {p.returncode}'}]"
         if not terminal_error and not returncode:
-            _record_session(dialog, info, session_id)
+            _record_session(dialog, info, session_id, content if asked is None else asked)
+        else:                                        # failed turn: the next one starts fresh
+            CODEX_SESSIONS.pop(dialog, None)
     finally:
         poll = getattr(p, "poll", None)
         if poll is not None and poll() is None:

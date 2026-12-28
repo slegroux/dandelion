@@ -396,6 +396,9 @@ a.msglink:hover{border-bottom-style:solid}
 .flash{position:sticky;bottom:10px;align-self:center;margin:8px auto 0;width:fit-content;
   background:var(--ok-ink);color:var(--bg);font-size:13px;border-radius:8px;padding:7px 14px;
   box-shadow:0 6px 18px rgba(0,0,0,.18);animation:flashin .15s ease-out}
+.toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:90;max-width:min(560px,90vw);
+  background:var(--ink);color:var(--bg);font-size:13px;border-radius:8px;padding:9px 16px;
+  box-shadow:0 6px 18px rgba(0,0,0,.25)}
 @keyframes flashin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 /* the cell a/b will target (last hovered) */
 #stream .row:hover{box-shadow:inset 2px 0 0 var(--line)}
@@ -898,3 +901,5 @@ select.msel:hover{background-color:var(--hover);color:var(--ink)}
   .md .highlight pre{color:#2B2A27;border:none}
   .md .highlight .copy-btn{color:#66635B;border-color:#E4E1D8;background:#FAF9F5}
 }
+
+.tag.ai-edited{margin-left:6px;color:var(--muted);background:none;border:1px solid var(--line);font-weight:500}

@@ -44,7 +44,7 @@ def _run_route(monkeypatch, model, rich, tool_only=False):
 
 
 def test_codex_route_with_images_says_it_cannot_send_them(monkeypatch):
-    seen, m = _run_route(monkeypatch, "codex-gpt-5.5-high",
+    seen, m = _run_route(monkeypatch, "codex-default-high",
                          [{"type": "image/png", "data": PNG}])
     assert seen["codex"] == "1 image output(s) not sent: the Codex route is text-only"
     assert "claude" not in seen
@@ -53,14 +53,14 @@ def test_codex_route_with_images_says_it_cannot_send_them(monkeypatch):
 
 
 def test_tool_only_codex_turn_with_images_still_gets_the_updated_line(monkeypatch):
-    _, m = _run_route(monkeypatch, "codex-gpt-5.5-high",
+    _, m = _run_route(monkeypatch, "codex-default-high",
                       [{"type": "image/png", "data": PNG}], tool_only=True)
     assert m.output.startswith("_1 image output(s) not sent")
     assert m.output.endswith("_Updated the notebook cells as requested._")
 
 
 def test_codex_route_without_images_has_no_note(monkeypatch):
-    seen, m = _run_route(monkeypatch, "codex-gpt-5.5-high", [])
+    seen, m = _run_route(monkeypatch, "codex-default-high", [])
     assert seen["codex"] == ""
     assert m.output == "ans"
 
@@ -84,16 +84,16 @@ def test_note_reaches_the_codex_turn_text(monkeypatch):
 
 
 def test_note_counts_every_image_output_not_just_the_sent_ones(monkeypatch):
-    seen, _ = _run_route(monkeypatch, "codex-gpt-5.5-high",
+    seen, _ = _run_route(monkeypatch, "codex-default-high",
                          [{"type": "image/png", "data": PNG}] * 7)
     assert seen["codex"].startswith("7 image output(s)")
-    seen, _ = _run_route(monkeypatch, "codex-gpt-5.5-high",
+    seen, _ = _run_route(monkeypatch, "codex-default-high",
                          [{"type": "image/svg+xml", "data": "<svg/>"}])
     assert seen["codex"].startswith("1 image output(s)")
 
 
 def test_malformed_rich_items_do_not_break_the_stream(monkeypatch):
-    for model in ("codex-gpt-5.5-high", "claude-cli-opus-high"):
+    for model in ("codex-default-high", "claude-cli-opus-high"):
         for bad in (["not-a-dict", None, {"type": "image/png", "data": PNG}], "oops"):
             _, m = _run_route(monkeypatch, model, bad)
             assert m.output.endswith("ans")
