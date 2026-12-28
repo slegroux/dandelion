@@ -111,10 +111,6 @@ export SOLVEIT_H100_TOKEN='...'
 Edit `targets.yaml` and set the `h100.ssh.host` to your H100 (an entry in
 `~/.ssh/config`, or `user@1.2.3.4`).
 
-> Prefer pip? It still works: `pip install python-fasthtml pyyaml uvicorn`
-> (add `solveit_client` to connect to a SolveIt server), then drop the `uv run`
-> prefix from the commands below.
-
 ### Signing in to Claude
 
 The **Claude** models in Ask AI run through the `claude` CLI on your Claude Pro or
@@ -212,8 +208,10 @@ tunnels it back.
 > non-loopback host without `--token`** (or `DANDELION_KERNEL_TOKEN`), after which
 > every request must carry a matching `_solveit` cookie. The H100 flow keeps it on
 > `127.0.0.1` and reaches it through the SSH tunnel, so no token is needed; only
-> pass `--token` if you expose the port directly. Likewise, the UI server binds
-> `127.0.0.1` by default — set `DANDELION_HOST=0.0.0.0` to expose the UI on your LAN.
+> pass `--token` if you expose the port directly. The UI server
+> has no login, so it answers only this machine: a request from another address gets a
+> 403, even with `DANDELION_HOST=0.0.0.0`. The one exception is your own tailnet, when
+> `DANDELION_TRUST_TAILNET=1` is set.
 
 ### How cells run, compared with Jupyter
 
@@ -268,7 +266,7 @@ Dandelion keeps two kinds of dependency apart, because they serve different jobs
 | `paper` | marker-pdf | app, for high-quality PDF → markdown |
 | `web` | trafilatura | app, for clean web-page/blog → markdown |
 | `solveit` | solveit_client | app, to connect to a SolveIt server |
-| `all` | kernel + paper + web + solveit | a full local workstation |
+| `all` | kernel + paper + web + solveit + nbdev | a full local workstation |
 
 ```bash
 # one machine, one venv: give the kernel the coding stack
@@ -285,9 +283,9 @@ matplotlib defaults to the headless `Agg` backend on the server, so
 
 ## Models & API keys
 
-The default **Codex CLI** model uses your installed `codex` command with an
-explicit Dandelion choice of `gpt-5.5` at `high` reasoning, so it needs no
-Dandelion API key. Open the **⚙ Settings** page (gear, top-right) to paste API
+The default **Codex CLI** model uses your installed `codex` command at `high`
+reasoning, on the model Codex recommends for your account (or the one set in your
+Codex config), so it needs no Dandelion API key. Open the **⚙ Settings** page (gear, top-right) to paste API
 keys for the direct SDK providers — Anthropic (Claude) and Zhipu (GLM). Keys are stored in
 `~/.config/dandelion/secrets.json` (chmod 600, gitignored); an environment
 variable of the same name always overrides the file.
@@ -339,16 +337,16 @@ uv run python -m dandelion.cli up h100
 # 2. check a target is healthy
 uv run python -m dandelion.cli doctor h100
 
-# 3. launch the UI
-uv run python -m dandelion.cli serve        # http://localhost:8000
+# 3. launch the UI on that target (on a laptop: DANDELION_TARGET=kernel)
+DANDELION_TARGET=h100 uv run python -m dandelion.cli serve   # http://localhost:8000
 ```
 
 One server per data folder: `serve` refuses to start while another Dandelion
 server uses the same `DANDELION_DATA`, because two would overwrite each other's
 dialogs. For a second server, give it its own folder and port, e.g.
-`mkdir -p /tmp/dandelion-test && touch /tmp/dandelion-test/.dandelion-store && DANDELION_DATA=/tmp/dandelion-test DANDELION_PORT=8002 uv run python -m dandelion.cli serve` (the marker file lets a new folder save).
+`mkdir -p /tmp/dandelion-test && touch /tmp/dandelion-test/.dandelion-store && DANDELION_DATA=/tmp/dandelion-test DANDELION_PORT=8002 DANDELION_TARGET=kernel uv run python -m dandelion.cli serve` (the marker file lets a new folder save).
 
-In the UI, the top-right dropdown flips between `local` and `h100`. A green LED =
+In the UI, the top-right dropdown switches between `kernel`, `local` and `h100`. A green LED =
 live server; amber = running on the mock (with a banner telling you why).
 
 ### Editable cells
@@ -733,7 +731,7 @@ touches no network, so Build never rate-limits. The tradeoff: the template extra
 `nbdev-new` yourself once if you want them. If nbdev isn't installed, Build falls
 back to a minimal `pyproject.toml` (still tangles to `.py`); `DANDELION_NBDEV_SCAFFOLD=0`
 forces that path. Install nbdev with the `nbdev` extra
-(`uv pip install "dandelion[nbdev]"`).
+(`uv sync --inexact --extra nbdev`).
 
 Two nice properties fall out:
 
@@ -767,7 +765,7 @@ it:
   imports the *paper*, not the abstract page.
 - Any other page (a **blog/article**) is fetched and reduced to just the main
   content (no nav/ads/footer): **trafilatura** with the **`web`** extra
-  (`uv pip install "dandelion[web]"`), or a built-in **bs4 + markdownify**
+  (`uv sync --inexact --extra web`), or a built-in **bs4 + markdownify**
   fallback without it.
 
 Either way the source becomes markdown in the same reader, so the stepper,
@@ -800,7 +798,7 @@ highlighting passages into the same dialog (close it with **✕** when done).
 
 PDFs are converted to markdown and rendered with the same math/code pipeline as
 the rest of the app. The reader is **marker** — **required** for PDFs: install
-the **`paper`** extra (`uv pip install "dandelion[paper]"`, also in
+the **`paper`** extra (`uv sync --inexact --extra paper`, also in
 `[all]`). It preserves structure, tables, **equations as LaTeX** (rendered via
 KaTeX), and **figures/diagrams** — extracted images are saved next to the
 conversion cache and render inline, both in the reading panel and in the note

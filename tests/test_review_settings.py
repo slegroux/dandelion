@@ -244,6 +244,6 @@ def test_settings_post_round_trip_saves_default_model(monkeypatch):
 def test_default_model_picker_groups_by_billing():
     from dandelion import app
     assert app._is_subscription_model("claude-opus-high")
-    assert app._is_subscription_model("codex-gpt-5.5-high")
+    assert app._is_subscription_model("codex-default-high")
     assert not app._is_subscription_model("claude")      # Anthropic API
     assert not app._is_subscription_model("glm")
