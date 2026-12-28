@@ -198,6 +198,19 @@ def output_streams_and_stop_stops(pg, w):
 
 
 @step
+def shell_lines_run_and_stop(pg, w):
+    new_dialog(pg, w)
+    send(pg, "files = !printf 'a\\nb\\n'\n!echo from the shell\nprint(files)", "code")
+    expect(cell(pg, 0).locator(".out")).to_have_text(re.compile(r"^\s*from the shell\s+\['a', 'b'\]\s*$"))
+    send(pg, "!echo started; sleep 60", "code")
+    live = cell(pg, 1).locator(".exec-live")
+    expect(live.locator("pre.out")).to_contain_text("started")
+    live.get_by_role("button", name="Stop").click()
+    expect(live).to_have_count(0)
+    expect(cell(pg, 1).locator(".out")).to_contain_text("KeyboardInterrupt")
+
+
+@step
 def notes_render_and_esc_saves(pg, w):
     new_dialog(pg, w)
     send(pg, "# Title\n\nEuler: $e^{i\\pi}$", "note")
