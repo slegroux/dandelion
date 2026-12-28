@@ -135,6 +135,33 @@ test:
 lint:
     uv run ruff check
 
+# Commit it through a pull request; once that is merged, `just release` publishes it.
+# Set the version, in both places it is written: `just bump 0.2.0`
+bump version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "✗ use X.Y.Z, e.g. just bump 0.2.0"; exit 1; }
+    perl -pi -e 's/^((?:__)?version(?:__)?) = ".*"/$1 = "{{version}}"/' pyproject.toml dandelion/__init__.py
+    git diff --stat -- pyproject.toml dandelion/__init__.py
+
+# The tag starts .github/workflows/release.yml, which runs the tests and publishes.
+# Release what is on GitHub's main: tag it with its version and push the tag
+release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch --quiet --tags origin main
+    commit="$(git rev-parse refs/remotes/origin/main)"
+    version="$(git show "$commit:pyproject.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+    [ -n "$version" ] || { echo "✗ no version in pyproject.toml on main"; exit 1; }
+    if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+        echo "✗ v$version is already tagged: run \`just bump X.Y.Z\` and merge it first"; exit 1
+    fi
+    git log -1 --format="Release v$version from main: %h %s" "$commit"
+    read -r -p "Publish it? [y/N] " ok
+    [ "$ok" = y ] || { echo "Nothing published."; exit 1; }
+    git tag -a "v$version" -m "Dandelion $version" "$commit"
+    git push origin "refs/tags/v$version"
+
 # Diagnose the kernel target (DNS, port, token, /test_route).
 doctor:
     uv run python -m dandelion.cli doctor kernel
