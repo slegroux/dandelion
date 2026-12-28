@@ -14,7 +14,7 @@ Endpoints (simple JSON):
     GET  /test_route            -> "here"          (what doctor/solveit_client probe)
     GET  /health                -> {ok, dialogs}
     POST /exec     {dialog,code}                    -> {output, rich}
-    POST /exec_start {dialog,code}                  -> {run_id}          (async)
+    POST /exec_start {dialog,code}                  -> {run_id, busy}    (async)
     GET  /exec_poll?dialog=&run_id=                 -> {output,done,rich,error,interrupted}
     POST /exec_stop  {dialog,run_id}                -> {ok, done}        (KeyboardInterrupt)
     POST /complete {dialog,code,line,col}           -> {completions}
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import ctypes
 import hmac
 import io
@@ -337,6 +338,9 @@ def run_code(dialog: str, code: str) -> tuple[str, list]:
 # thread that streams stdout/stderr into a per-run buffer, /exec_poll snapshots it
 # ~live, and /exec_stop raises KeyboardInterrupt in the worker.
 RUNS: dict[str, "RunState"] = {}
+# Finished runs replaced by a newer one in their dialog, kept a little so a page that
+# polls late still gets its own cell's output.
+_FINISHED: "collections.deque[RunState]" = collections.deque(maxlen=8)
 _RUNS_GUARD = threading.Lock()
 
 
@@ -396,14 +400,16 @@ def _run_worker(run: "RunState") -> None:
             run.done = True
 
 
-def exec_start(dialog: str, code: str) -> str:
-    """Start an async run of `code` in `dialog`. Returns its run_id. Only one active
-    run per dialog: if one is still running, its run_id is returned unchanged (the
-    per-dialog lock would serialize a second worker anyway, so we don't spawn one)."""
+def exec_start(dialog: str, code: str) -> str | None:
+    """Start an async run of `code` in `dialog`. Returns its run_id, or None when a
+    run is still active there: `code` was NOT started. (Handing back the active run's
+    id would make the caller show, and save, that run's output as this code's.)"""
     with _RUNS_GUARD:
         existing = RUNS.get(dialog)
         if existing is not None and not existing.done:
-            return existing.run_id            # busy — reuse the active run
+            return None                       # busy
+        if existing is not None:              # its result may not have been fetched yet
+            _FINISHED.append(existing)
         run = RunState(dialog, code)
         RUNS[dialog] = run
     t = threading.Thread(target=_run_worker, args=(run,), daemon=True)
@@ -412,11 +418,19 @@ def exec_start(dialog: str, code: str) -> str:
     return run.run_id
 
 
+def _find_run(dialog: str, run_id: str) -> "RunState | None":
+    """The run with this id, wherever it is now: replaced by a newer run, or started
+    before its dialog was renamed."""
+    with _RUNS_GUARD:
+        runs = [RUNS.get(dialog), *RUNS.values(), *_FINISHED]
+    return next((r for r in runs if r is not None and r.run_id == run_id), None)
+
+
 def exec_poll(dialog: str, run_id: str) -> dict:
     """Non-blocking snapshot of a run's buffer: {output, done, rich, error,
     interrupted}. rich is only populated once done. Unknown run → done+error."""
-    run = RUNS.get(dialog)
-    if run is None or run.run_id != run_id:
+    run = _find_run(dialog, run_id)
+    if run is None:
         return {"output": "", "done": True, "rich": [],
                 "error": "unknown run", "interrupted": False}
     return run.snapshot()
@@ -443,8 +457,8 @@ def _async_raise(thread_id: int, exctype) -> bool:
 def exec_stop(dialog: str, run_id: str) -> dict:
     """Interrupt an active run by raising KeyboardInterrupt in its worker thread.
     Returns {ok, done}. A no-op (ok=True) if the run is unknown or already done."""
-    run = RUNS.get(dialog)
-    if run is None or run.run_id != run_id:
+    run = _find_run(dialog, run_id)
+    if run is None:
         return {"ok": False, "error": "unknown run"}
     if run.done:
         return {"ok": True, "done": True}
@@ -691,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"output": out, "rich": rich})
         if path == "/exec_start":
             run_id = exec_start(payload.get("dialog", "default"), payload.get("code", ""))
-            return self._send(200, {"run_id": run_id})
+            return self._send(200, {"run_id": run_id, "busy": run_id is None})
         if path == "/exec_stop":
             r = exec_stop(payload.get("dialog", "default"), payload.get("run_id", ""))
             return self._send(200, r)

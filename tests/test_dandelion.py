@@ -1570,6 +1570,7 @@ def test_stream_path_resolves_injection_before_reaching_ai(monkeypatch):
         return iter(())                                    # no tokens
     monkeypatch.setattr(app, "stream_claude", fake_stream)
     monkeypatch.setitem(app.STATE, "backend", b)
+    app._set_pending_stream("inj/stream", m.id)
 
     resp = app.stream_answer("inj/stream", m.id)
     async def drain():
@@ -1891,7 +1892,8 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))
     from dandelion.client import _load_dialogs, _save_dialogs, Msg
 
-    (tmp_path / "dialogs-kernel.private").write_text("paper/private-ap\n")
+    from dandelion.client import _dir_path, _write_private_dialogs
+    _write_private_dialogs("kernel", {"paper/private-ap"})
     _save_dialogs("kernel", {
         "paper/private-ap": [Msg("m1", "note", "private")],
         "paper/public": [Msg("m2", "note", "public")],
@@ -1899,7 +1901,7 @@ def test_private_dialogs_save_to_gitignored_local_overlay(monkeypatch, tmp_path)
 
     from dandelion.client import _read_dir
     assert list(_read_dir(tmp_path / "dialogs-kernel.d")) == ["paper/public"]
-    assert list(_read_dir(tmp_path / "dialogs-kernel.local.d")) == ["paper/private-ap"]
+    assert list(_read_dir(_dir_path("kernel", True))) == ["paper/private-ap"]
     loaded = _load_dialogs("kernel")
     assert loaded["paper/private-ap"][0].content == "private"
     assert loaded["paper/public"][0].content == "public"
