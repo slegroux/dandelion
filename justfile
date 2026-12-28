@@ -13,6 +13,8 @@
 
 kernel_port := "5055"     # must match the `kernel` target's url in targets.yaml
 ui_port     := "8000"
+# The command that stops what `start` started: `stop` needs the same ports.
+stop_cmd    := "just" + (if kernel_port != "5055" { " kernel_port=" + kernel_port } else { "" }) + (if ui_port != "8000" { " ui_port=" + ui_port } else { "" }) + " stop"
 
 # Extras every app process runs with. `paper` (marker) is included by default so
 # opening a PDF gets real structure — headings/sections/equations — out of the box
@@ -92,7 +94,7 @@ start reload="":
     UIPID=$!
     for i in $(seq 1 60); do up_ui {{ui_port}} && break; kill -0 $UIPID 2>/dev/null || break; sleep 0.5; done
     if up_ui {{ui_port}}; then
-        echo "✓ running in the background → http://localhost:{{ui_port}}   (stop with: just stop)"
+        echo "✓ running in the background → http://localhost:{{ui_port}}   (stop with: {{stop_cmd}})"
         open "http://localhost:{{ui_port}}" || true
     else
         echo "✗ UI didn't come up — last lines of $LOG/ui.log:"; tail -n 5 "$LOG/ui.log"; exit 1
