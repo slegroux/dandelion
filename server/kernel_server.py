@@ -44,6 +44,7 @@ import threading
 import warnings
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from dandelion import claude_cli   # CLI (subscription) Claude + shared notebook preamble
 from dandelion import codex_cli    # installed Codex CLI path (current local auth/config)
@@ -651,21 +652,20 @@ class Handler(BaseHTTPRequestHandler):
         return host in {"127.0.0.1", "localhost", "::1"}
 
     def _same_site(self) -> bool:
-        """False for a request a web page made. /exec runs arbitrary code, and any
-        site can POST to localhost without a CORS preflight (text/plain body), with
-        a Host header that looks local. Browsers mark such requests: Sec-Fetch-Site
-        and Origin can't be set or removed from page script. The kernel serves no
-        pages, and its real clients (the app, doctor, curl) send neither."""
+        """False for a request a web page on another site made the browser send. The
+        Host check can't catch those (the page really does address localhost), and a
+        text/plain POST needs no CORS preflight, so without this any page you visit
+        could reach /exec. Same rule as the web UI's _LocalGuard: non-browser clients
+        (the UI's own backend, scripts) send neither header and pass."""
         sfs = self.headers.get("Sec-Fetch-Site")
         if sfs and sfs not in ("same-origin", "none"):
             return False
         origin = self.headers.get("Origin")
-        if origin is None:
+        if not origin:
             return True
-        from urllib.parse import urlparse
         try:
-            return bool(origin) and urlparse(origin).netloc == self.headers.get("Host", "")
-        except ValueError:                            # malformed Origin
+            return urlsplit(origin).netloc == self.headers.get("Host", "")
+        except ValueError:                            # malformed Origin: refuse
             return False
 
     def do_GET(self):

@@ -265,8 +265,8 @@ def test_names_are_nfc_normalised(backend):
     assert name == "caf\u00e9/untitled"
 
 
-def test_groups_json_never_names_local_only_dialogs(tmp_path, monkeypatch):
-    monkeypatch.setattr(app, "_ensure_target", lambda: None)
+def test_groups_json_never_names_local_only_dialogs():
+    from dandelion.client import _InMemoryBackend
     b = _InMemoryBackend(store_key="kernel")
     app.STATE["backend"] = b
     for name in ("work/a", "work/secret", "hidden/deep/x", "pub"):

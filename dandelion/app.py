@@ -472,6 +472,9 @@ def _start_streamed_exec(backend, dialog: str, mid: str) -> None:
     code = m.content if m is not None else ""
     try:
         run_id = backend.exec_start(dialog, mid)
+        with _STATE_LOCK:
+            if run_id in _RUN_CODE:           # a kernel server from before `busy`: the id is
+                raise KernelBusy(dialog)      # the active run's, and this cell didn't start
     except KernelBusy:
         set_cur("flash", "Not run: a cell in this dialog is still running. "
                          "Stop it or wait for it to finish, then run this one again.")

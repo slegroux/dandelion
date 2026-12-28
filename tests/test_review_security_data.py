@@ -303,3 +303,14 @@ def test_a_question_asked_again_is_answered_even_if_the_old_answer_ends_first(as
     monkeypatch.setattr(app, "stream_claude", lambda *a, **k: iter(["new answer"]))
     _drain(app.stream_answer("ans", m.id))
     assert m.output == "new answer"
+
+
+def test_an_older_kernel_that_answers_with_the_active_runs_id_counts_as_busy(backend):
+    a = backend.add("runs", "import time\ntime.sleep(.3)\nprint('from A')", "code")
+    b = backend.add("runs", "print('from B')", "code")
+    app.cell_exec(a.id)
+    run = app._pending_run_id("runs", a.id)
+    backend.exec_start = lambda dialog, mid: run
+    assert "still running" in app.to_xml(app.cell_exec(b.id))
+    _drain(app.exec_stream("runs", a.id, run))
+    assert a.output == "from A" and b.output == "" and app._pending_run_id("runs", b.id) is None

@@ -1,0 +1,14 @@
+# How GitHub groups merged pull requests in generated release notes, by label.
+# A pull request without one of these labels lands under "Other changes".
+changelog:
+  exclude:
+    labels: [skip-release-notes]
+  categories:
+    - title: New
+      labels: [enhancement]
+    - title: Fixed
+      labels: [bug]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ["*"]
