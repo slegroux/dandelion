@@ -3994,6 +3994,8 @@ def cell_run_all():
     dialog = cur("dialog")
     for m in list(backend.messages(dialog)):
         if m.msg_type == "code":
+            with _STATE_LOCK:       # an earlier run of this cell must not save over this one
+                _RUN_CODE.pop(STATE["pending_run"].get((dialog, m.id)), None)
             backend.exec(dialog, m.id)
     return Stream()
 

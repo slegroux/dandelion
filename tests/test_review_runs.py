@@ -274,3 +274,24 @@ def test_restart_reports_what_happened(monkeypatch, ok, says):
     monkeypatch.setattr(app, "Stream", lambda: None)
     app.kernel_restart()
     assert says in said["flash"]
+
+
+def test_run_all_is_not_overwritten_by_the_run_it_replaces(monkeypatch):
+    """The earlier run ended, but its stream had not saved it yet when Run all ran."""
+    import asyncio
+    from dandelion import app
+    b = client._InMemoryBackend()
+    m = b.add("d", "x", "code")
+    b.exec = lambda d, i: b.store_result(d, i, "x", "new")
+    b.exec_poll = lambda *_: {"output": "old", "rich": [], "done": True}
+    monkeypatch.setitem(app.STATE, "backend", b)
+    monkeypatch.setitem(app.STATE, "pending_run", {("d", m.id): "r"})
+    monkeypatch.setitem(app._RUN_CODE, "r", "x")
+    monkeypatch.setattr(app, "cur", lambda k: "d")
+    monkeypatch.setattr(app, "Stream", lambda: None)
+    app.cell_run_all()
+
+    async def drain():
+        return [c async for c in app.exec_stream("d", m.id, "r").body_iterator]
+    asyncio.run(drain())
+    assert m.output == "new"
