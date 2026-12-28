@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import contextvars
 import ctypes
+import functools
 import hmac
 import io
 import itertools
@@ -102,6 +104,10 @@ _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
 
+class DialogBusy(RuntimeError):
+    """The dialog's cell is still running."""
+
+
 def _lock_for(dialog: str) -> threading.Lock:
     with _LOCKS_GUARD:
         lk = _LOCKS.get(dialog)
@@ -112,17 +118,20 @@ def _lock_for(dialog: str) -> threading.Lock:
 
 
 @contextlib.contextmanager
-def _dialog_locks(*dialogs: str):
+def _dialog_locks(*dialogs: str, timeout: float = -1):
     """Hold the per-dialog lock(s) for `dialogs`. Deduped and sorted so two
     concurrent multi-dialog ops (e.g. /rename a↔b) acquire in the same order and
-    never deadlock."""
-    locks = [_lock_for(d) for d in sorted(set(dialogs))]
-    for lk in locks:
-        lk.acquire()
+    never deadlock. With a `timeout` (seconds), raises DialogBusy past it."""
+    held = []
     try:
+        for d in sorted(set(dialogs)):
+            lk = _lock_for(d)
+            if not lk.acquire(timeout=timeout):
+                raise DialogBusy(d)
+            held.append(lk)
         yield
     finally:
-        for lk in reversed(locks):
+        for lk in reversed(held):
             lk.release()
 
 
@@ -191,34 +200,35 @@ def _rich_repr(val) -> dict | None:
     Covers DataFrames (_repr_html_), PIL/other images (_repr_png_/_repr_jpeg_).
     matplotlib Figures are handled by _capture_figs, so skip them here.
     """
-    if type(val).__module__.startswith("matplotlib"):
+    # A class (`pd.DataFrame`) has the same methods, unbound: it shows as its repr.
+    if isinstance(val, type) or type(val).__module__.startswith("matplotlib"):
         return None
+
+    def show(meth):
+        """What the display method gives, or None: an object that fails to draw itself,
+        or answers to any name (a Mock), falls back to its repr."""
+        fn = getattr(val, meth, None)
+        if not callable(fn):
+            return None
+        try:
+            out = fn()
+        except Exception as e:  # noqa: BLE001
+            _dbg(f"_rich_repr: {meth} failed: {type(e).__name__}: {e}")
+            return None
+        return out if isinstance(out, (str, bytes)) and out else None
     # Audio first: a carrier from dandelion.audio.play() advertises a WAV via
     # _repr_audio_wav_, returning a complete base64-encoded WAV file (the kernel
     # side of the audio contract). Checked before the image/html branches.
-    fn = getattr(val, "_repr_audio_wav_", None)
-    if callable(fn):
-        b64 = fn()
-        if b64:
-            return {"type": "audio/wav", "data": b64}
-    for meth, mime in (("_repr_png_", "image/png"), ("_repr_jpeg_", "image/jpeg")):
-        fn = getattr(val, meth, None)
-        if callable(fn):
-            data = fn()
-            if data:
-                return {"type": mime, "data": data if isinstance(data, str) else _b64(data)}
+    for meth, mime in (("_repr_audio_wav_", "audio/wav"), ("_repr_png_", "image/png"),
+                       ("_repr_jpeg_", "image/jpeg")):
+        if data := show(meth):
+            return {"type": mime, "data": data if isinstance(data, str) else _b64(data)}
     # SVG before HTML: an object offering both (e.g. a vector figure) is sharper
     # as inline SVG than as an <img>. svg markup is text, so it's passed through.
-    fn = getattr(val, "_repr_svg_", None)
-    if callable(fn):
-        svg = fn()
-        if svg:
-            return {"type": "image/svg+xml", "data": svg}
-    fn = getattr(val, "_repr_html_", None)
-    if callable(fn):
-        html = fn()
-        if html:
-            return {"type": "text/html", "data": html}
+    for meth, mime in (("_repr_svg_", "image/svg+xml"), ("_repr_html_", "text/html")):
+        if text := show(meth):
+            return {"type": mime, "data": text if isinstance(text, str)
+                    else text.decode(errors="replace")}
     return None
 
 
@@ -230,14 +240,11 @@ def complete_code(dialog: str, code: str, line: int, col: int) -> list:
     (jedi's convention). Returns [] if jedi isn't installed or anything goes wrong
     (completion is best-effort; never break typing)."""
     try:
-        import jedi
-    except ImportError:
-        return []
-    try:
-        with _dialog_locks(dialog):     # don't introspect a namespace mid-exec
+        with _dialog_locks(dialog, timeout=0.3):   # a cell is running: no completions
+            import jedi                            # after the wait: slow beside a busy cell
             script = jedi.Interpreter(code, namespaces=[_ns(dialog)])
             comps = script.complete(line, col)
-    except Exception:  # noqa: BLE001 — jedi can raise on odd partial source
+    except Exception:  # noqa: BLE001 — no jedi, or it raised on odd partial source
         return []
     out = []
     for c in comps[:50]:                     # cap: a dropdown needs only so many
@@ -254,6 +261,60 @@ def _split_last_expr(code: str, tree: ast.Module):
     if not suppress and tree.body and isinstance(tree.body[-1], ast.Expr):
         return ast.Expression(tree.body.pop().value)
     return None
+
+
+# Where the cell running on this thread prints. sys.stdout is one per process, and cells
+# of different dialogs run at the same time, so it is replaced by a stream that looks up
+# the run it is written from. Threads a cell starts have no value here: they print to the
+# run that started last.
+_OUT: "contextvars.ContextVar[io.StringIO | None]" = contextvars.ContextVar("out", default=None)
+_OUT_GUARD = threading.Lock()
+_OUT_ACTIVE: list = []                 # the buffers of the runs going on, oldest first
+_OUT_SAVED: list = []                  # the process's own (stdout, stderr) meanwhile
+
+
+class _RunStream(io.TextIOBase):
+    encoding = "utf-8"
+
+    def __init__(self, own):
+        self._own = own                # the terminal: for prints outside any run
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        out = _OUT.get()
+        if out is None:
+            active = _OUT_ACTIVE[-1:]
+            out = active[0] if active else self._own
+        return out.write(s) if out is not None else len(s)
+
+    def flush(self) -> None:
+        if self._own is not None and not _OUT_ACTIVE:
+            self._own.flush()
+
+
+@contextlib.contextmanager
+def _capture_output(buf: io.StringIO):
+    """Send what this thread prints to `buf` until the block ends."""
+    import sys
+    with _OUT_GUARD:
+        if not _OUT_ACTIVE:
+            _OUT_SAVED[:] = [sys.stdout, sys.stderr]
+            sys.stdout, sys.stderr = _RunStream(sys.stdout), _RunStream(sys.stderr)
+        _OUT_ACTIVE.append(buf)
+    token = _OUT.set(buf)
+    try:
+        yield
+    finally:
+        _OUT.reset(token)
+        with _OUT_GUARD:
+            for i, b in enumerate(_OUT_ACTIVE):
+                if b is buf:           # by identity
+                    del _OUT_ACTIVE[i]
+                    break
+            if not _OUT_ACTIVE:
+                sys.stdout, sys.stderr = _OUT_SAVED
 
 
 _CELL_RUNS = itertools.count(1)
@@ -295,22 +356,23 @@ def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | 
     ns = _ns(dialog)
     err = None
     try:
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), \
-                warnings.catch_warnings():
+        with _capture_output(buf):
             # plt.show() is a no-op under the headless Agg backend, but matplotlib
             # still warns "FigureCanvasAgg is non-interactive…" to stderr — pure
             # noise here, since _capture_figs() renders the figure inline anyway.
+            # Set for the whole process: catch_warnings is not safe across threads.
             warnings.filterwarnings("ignore", message="FigureCanvasAgg is non-interactive")
-            exec(compile(tree, filename, "exec"), ns)
+            # dont_inherit: cells must not get this file's `annotations` future import
+            exec(compile(tree, filename, "exec", dont_inherit=True), ns)
             if last_expr is not None:
-                val = eval(compile(last_expr, filename, "eval"), ns)
+                val = eval(compile(last_expr, filename, "eval", dont_inherit=True), ns)
                 if val is not None:
                     r = _rich_repr(val)
                     if r:
                         rich_out.append(r)
                     else:
                         print(repr(val), file=buf)
-    except Exception as e:  # noqa: BLE001 — surface kernel errors as output
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — surface kernel errors as output
         print(f"{type(e).__name__}: {e}", file=buf)
         _dbg(f"_execute: exec/eval raised: {type(e).__name__}: {e}")
         err = f"{type(e).__name__}: {e}"
@@ -387,11 +449,14 @@ def _run_worker(run: "RunState") -> None:
             err = _execute(run.dialog, run.code, run.buf, run.rich)
         with run._lock:
             run.error = err
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:                  # said in the output: it is not all there
+        text = run.buf.getvalue()
+        run.buf.write("KeyboardInterrupt" if not text or text.endswith("\n") else "\nKeyboardInterrupt")
         with run._lock:
             run.interrupted = True
             run.error = "KeyboardInterrupt"
     except BaseException as e:  # noqa: BLE001 — a worker must never die silently
+        run.buf.write(f"{type(e).__name__}: {e}")
         with run._lock:
             run.error = f"{type(e).__name__}: {e}"
         _dbg(f"_run_worker: {type(e).__name__}: {e}")
@@ -467,6 +532,49 @@ def exec_stop(dialog: str, run_id: str) -> dict:
     return {"ok": True, "done": False, "delivered": delivered}
 
 
+RESET_WAIT_S = 2.0              # how long a restart waits for the running cell to stop
+
+
+def reset_kernel(dialog: str) -> None:
+    """Restart a dialog's kernel: stop its running cell and drop its namespace.
+
+    A cell stuck inside a C call can't be interrupted (see _async_raise). It is left
+    behind instead of waited for: it keeps the old namespace and the old lock, and the
+    dialog gets new ones, so the restart always works."""
+    with _RUNS_GUARD:
+        run = RUNS.get(dialog)
+    if run is not None and not run.done:
+        exec_stop(dialog, run.run_id)
+        if run.thread is not None:
+            run.thread.join(RESET_WAIT_S)
+    try:
+        with _dialog_locks(dialog, timeout=0.5):
+            _drop_kernel(dialog)
+    except DialogBusy:
+        _drop_kernel(dialog)
+    with _LOCKS_GUARD:                       # recreated on next use
+        _LOCKS.pop(dialog, None)
+    with _RUNS_GUARD:
+        if run is not None and RUNS.get(dialog) is run:
+            _FINISHED.append(RUNS.pop(dialog))         # a page may still poll it
+    if run is not None and not run.done:
+        run.buf.write("[kernel restarted while this cell was running]")
+        with run._lock:
+            run.interrupted, run.error, run.done = True, "kernel restarted", True
+
+
+def _drop_kernel(dialog: str) -> None:
+    import sys
+    ns = KERNELS.pop(dialog, None)
+    CLI_SESSIONS.pop(dialog, None)
+    CODEX_SESSIONS.pop(dialog, None)
+    # The backing module still references the whole namespace via sys.modules: drop it
+    # too, or a restart frees nothing. Only this dialog's: names can share a slug.
+    mod = sys.modules.get(_modname(dialog))
+    if mod is not None and (ns is None or mod.__dict__ is ns):
+        sys.modules.pop(_modname(dialog), None)
+
+
 # Variable/expression injection: $`expr` in a prompt is evaluated against the
 # dialog's live namespace and replaced with the value, fresh each send — SolveIt's
 # way of putting real kernel values in front of the AI ($`df.shape`, $`len(rows)`).
@@ -496,25 +604,35 @@ def inject_vars(dialog: str, content: str) -> tuple[str, list]:
     def repl(m, ns):
         expr = m.group(1).strip()
         try:
-            val = eval(compile(expr, "<inject>", "eval"), ns)   # noqa: S307 — user's own prompt
+            val = eval(compile(expr, "<inject>", "eval", dont_inherit=True), ns)   # noqa: S307 — user's own prompt
             return _inject_str(val)     # str(val) can itself raise (broken __str__) — guard it too
         except Exception as e:  # noqa: BLE001 — surface, don't crash the prompt
             warnings_.append(f"{expr}: {type(e).__name__}: {e}")
             _dbg(f"inject_vars: `{expr}` failed: {type(e).__name__}: {e}")
             return f"[unresolved `{expr}`: {type(e).__name__}]"
 
-    with _dialog_locks(dialog):     # eval against a stable namespace, not one mid-exec
-        ns = _ns(dialog)
-        return _INJECT_RE.sub(lambda m: repl(m, ns), content), warnings_
+    try:
+        with _dialog_locks(dialog, timeout=5):   # a stable namespace, not one mid-exec
+            ns = _ns(dialog)
+            return _INJECT_RE.sub(lambda m: repl(m, ns), content), warnings_
+    except DialogBusy:
+        return (_INJECT_RE.sub(lambda m: f"[unresolved `{m.group(1).strip()}`: a cell is running]",
+                               content), ["a cell is still running"])
 
 
 # Default API model per provider; override with env (e.g. OPENAI_MODEL=gpt-4.1).
 MODEL_NAMES = {
-    "claude": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
-    "codex": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+    "claude": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
+    "claude-api-opus": "claude-opus-5-6",
+    "claude-api-fable": "claude-fable-5-2",
+    "codex": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
     "glm": os.environ.get("ZHIPU_MODEL", "glm-4"),
 }
 
+
+# Per answer, thinking included: current models think before they write, and with a small
+# cap the thinking can use it all and leave no answer.
+MAX_TOKENS = 16_000
 
 # Subscription-backed Claude (the `claude` CLI), installed Codex CLI, and the
 # shared notebook-context preamble live in dandelion.*_cli modules, so the web
@@ -530,6 +648,8 @@ _DIAGRAM_GUIDANCE = claude_cli._DIAGRAM_GUIDANCE  # path attaches these in _buil
 
 
 def _is_claude_cli_model(model: str | None) -> bool:
+    if model in CALLERS:                      # claude-api-*: an API key, not the CLI
+        return False
     return model in CLI_MODELS or (isinstance(model, str) and model.startswith("claude-"))
 
 
@@ -537,10 +657,11 @@ def _is_codex_cli_model(model: str | None) -> bool:
     return model in CODEX_CLI_MODELS or (isinstance(model, str) and model.startswith("codex-"))
 
 
-def _call_claude(key: str, content: str, context: str = "", mode: str | None = None) -> str:
+def _call_claude(key: str, content: str, context: str = "", mode: str | None = None,
+                 model: str = "claude") -> str:
     import anthropic
     client = anthropic.Anthropic(api_key=key)
-    kw = {"model": MODEL_NAMES["claude"], "max_tokens": 1500,
+    kw = {"model": MODEL_NAMES[model], "max_tokens": MAX_TOKENS,
           "messages": [{"role": "user", "content": content}]}
     sysmsg = _system(context, mode)
     if sysmsg:
@@ -562,7 +683,7 @@ def _call_openai(key: str, content: str, context: str = "", mode: str | None = N
     # max_completion_tokens: the reasoning-tier models (o*/gpt-5*) reject the
     # legacy max_tokens param; the newer name works across all current models.
     r = client.chat.completions.create(
-        model=MODEL_NAMES["codex"], max_completion_tokens=1500, messages=msgs,
+        model=MODEL_NAMES["codex"], max_completion_tokens=MAX_TOKENS, messages=msgs,
     )
     return r.choices[0].message.content
 
@@ -578,8 +699,11 @@ def _call_zhipu(key: str, content: str, context: str = "", mode: str | None = No
     return r.choices[0].message.content
 
 
-CALLERS = {"claude": _call_claude, "codex": _call_openai, "glm": _call_zhipu}
-SDK_MODULE = {"claude": "anthropic", "codex": "openai", "glm": "zai"}
+CALLERS = {"claude": _call_claude, "codex": _call_openai, "glm": _call_zhipu,
+           "claude-api-opus": functools.partial(_call_claude, model="claude-api-opus"),
+           "claude-api-fable": functools.partial(_call_claude, model="claude-api-fable")}
+SDK_MODULE = {"claude": "anthropic", "claude-api-opus": "anthropic",
+              "claude-api-fable": "anthropic", "codex": "openai", "glm": "zai"}
 
 
 def run_prompt(dialog: str, content: str, model: str, context: str = "",
@@ -619,8 +743,8 @@ def run_prompt(dialog: str, content: str, model: str, context: str = "",
         except Exception as e:  # noqa: BLE001 — surface provider/runtime errors in the UI
             return f"[{label} error: {e}]"
 
-    with _dialog_locks(dialog):     # snapshot keys without racing a concurrent exec
-        known = [k for k in _ns(dialog) if not k.startswith("__")]
+    # list() is atomic: no need to wait for a running cell
+    known = [k for k in list(_ns(dialog)) if not k.startswith("__")]
     bits = [f"notebook context: {len(context)} chars"] if context else []
     if known:
         bits.append(f"kernel vars: {', '.join(known)}")
@@ -737,19 +861,7 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, p)
             return self._send(200, {"ok": bool(p), "added": added, "path": p})
         if path == "/reset":
-            import sys
-            d = payload.get("dialog", "")
-            with _dialog_locks(d):            # don't drop a namespace mid-exec
-                KERNELS.pop(d, None)
-                CLI_SESSIONS.pop(d, None)     # drop the CLI session too
-                CODEX_SESSIONS.pop(d, None)
-                # The backing module still references the whole namespace via
-                # sys.modules — drop it too, or /reset frees nothing (slow leak).
-                sys.modules.pop(_modname(d), None)
-            # And the per-dialog lock (recreated lazily on next use). Done after
-            # releasing it; a fresh lock for a just-reset dialog is harmless.
-            with _LOCKS_GUARD:
-                _LOCKS.pop(d, None)
+            reset_kernel(payload.get("dialog", ""))
             return self._send(200, {"ok": True})
         if path == "/rename":
             old, new = payload.get("old", ""), payload.get("new", "")

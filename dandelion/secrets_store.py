@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 # model id -> (provider label, env var the SDKs read)
 PROVIDERS: dict[str, tuple[str, str]] = {
     "claude": ("Anthropic", "ANTHROPIC_API_KEY"),
+    "claude-api-opus": ("Anthropic", "ANTHROPIC_API_KEY"),
+    "claude-api-fable": ("Anthropic", "ANTHROPIC_API_KEY"),
     "glm": ("Zhipu", "ZHIPU_API_KEY"),
     "codex": ("OpenAI", "OPENAI_API_KEY"),
 }
@@ -45,10 +49,25 @@ def load() -> dict:
     p = secrets_path()
     if p.exists():
         try:
-            return json.loads(p.read_text())
-        except (json.JSONDecodeError, OSError):
+            v = json.loads(p.read_text())
+            return v if isinstance(v, dict) else {}
+        except (ValueError, OSError):
             return {}
     return {}
+
+
+def _keep_unreadable(p: Path) -> None:
+    """Set a keys file that doesn't parse (a hand edit gone wrong) aside, rather than
+    write over it: the other keys are still in it."""
+    try:
+        if not p.exists() or isinstance(json.loads(p.read_text()), dict):
+            return
+    except ValueError:
+        pass
+    aside = p.with_name(f"{p.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
+    os.replace(p, aside)
+    os.chmod(aside, 0o600)
+    print(f"[dandelion] WARNING: {p} could not be read; kept as {aside.name}", file=sys.stderr)
 
 
 def save(provider_env: str, key: str) -> None:
@@ -56,6 +75,8 @@ def save(provider_env: str, key: str) -> None:
     p = secrets_path(write=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     data = load()
+    if not data:
+        _keep_unreadable(p)
     key = (key or "").strip()
     if key:
         data[provider_env] = key

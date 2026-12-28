@@ -66,6 +66,11 @@ offline with no live SolveIt server, subprocess, or network. Test files named
 - `dandelion/app.py` — FastHTML web app, routes, rendering, state, htmx/SSE wiring.
 - `dandelion/static/js/*` — thin client-side behavior; vendored libraries are under
   `dandelion/static/vendor/`. Avoid CDNs.
+  `drafts.js` carries open cell editors across every `#stream` swap: list a new action
+  that uses a cell's source there (`TAKES`/`NEEDS`) and accept `draft` in its route.
+- The dialog a request acts on comes from its page's address (`/open?dialog=…`): read it
+  with `cur("dialog")`, never from `STATE`.
+- `scripts/browser_walk.py` — walks the main flows in a real browser (also in CI).
 - `dandelion/client.py` — backend abstraction and notebook context serialization.
 - `dandelion/targets.py` / `targets.yaml` — local, kernel, and H100 target profiles.
 - `dandelion/tunnel.py` — SSH tunnel lifecycle for remote targets.

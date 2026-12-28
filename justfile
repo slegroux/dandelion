@@ -52,6 +52,14 @@ portkey_env := '''
     fi
 '''
 
+# up_ui / up_kernel PORT: whether Dandelion itself answers there. Something else on the
+# port is not "already running", and must be neither opened nor stopped.
+is_up := '''
+    up_ui(){ curl -s -m 5 "http://localhost:$1/settings" 2>/dev/null | grep -q "<title>Settings · Dandelion"; }
+    up_kernel(){ [ "$(curl -s -m 5 "http://localhost:$1/test_route" 2>/dev/null)" = here ]; }
+    taken(){ lsof -ti "tcp:$1" -sTCP:LISTEN >/dev/null 2>&1; }
+'''
+
 # Show the available recipes.
 default:
     @just --list
@@ -63,23 +71,27 @@ start reload="":
     #!/usr/bin/env bash
     set -uo pipefail
     LOG="$HOME/Library/Logs/Dandelion"; mkdir -p "$LOG"
-    up(){ curl -s -o /dev/null "http://localhost:$1/" 2>/dev/null; }
-    if up {{ui_port}}; then
+    {{is_up}}
+    if up_ui {{ui_port}}; then
         echo "✓ already running → http://localhost:{{ui_port}}"; open "http://localhost:{{ui_port}}" || true; exit 0
+    fi
+    if taken {{ui_port}}; then
+        echo "✗ port {{ui_port}} is used by another program. Stop it, or: just ui_port=8001 start"; exit 1
     fi
     RELOAD_ENV=""
     if [ "{{reload}}" = "reload" ]; then RELOAD_ENV="DANDELION_RELOAD=1"; echo "  (auto-reload on)"; fi
-    if ! up {{kernel_port}}; then
+    if ! up_kernel {{kernel_port}}; then
+        if taken {{kernel_port}}; then echo "✗ port {{kernel_port}} is used by another program."; exit 1; fi
         echo "▶ kernel server → :{{kernel_port}}  (logs: $LOG/kernel.log)"
         {{portkey_env}}
         nohup env $PKENV uv run {{run_extras}} python -m server.kernel_server --port {{kernel_port}} >"$LOG/kernel.log" 2>&1 &
-        for i in $(seq 1 120); do up {{kernel_port}} && break; sleep 0.5; done
+        for i in $(seq 1 120); do up_kernel {{kernel_port}} && break; sleep 0.5; done
     fi
     echo "▶ web UI → http://localhost:{{ui_port}}  (logs: $LOG/ui.log)"
     nohup env $RELOAD_ENV DANDELION_ALLOWED_HOSTS="{{tailnet_host}}" DANDELION_TRUST_TAILNET="{{trust_tailnet}}" DANDELION_TARGET=kernel DANDELION_PORT={{ui_port}} uv run {{run_extras}} python -m dandelion.cli serve >"$LOG/ui.log" 2>&1 &
     UIPID=$!
-    for i in $(seq 1 60); do up {{ui_port}} && break; kill -0 $UIPID 2>/dev/null || break; sleep 0.5; done
-    if up {{ui_port}}; then
+    for i in $(seq 1 60); do up_ui {{ui_port}} && break; kill -0 $UIPID 2>/dev/null || break; sleep 0.5; done
+    if up_ui {{ui_port}}; then
         echo "✓ running in the background → http://localhost:{{ui_port}}   (stop with: just stop)"
         open "http://localhost:{{ui_port}}" || true
     else
@@ -94,8 +106,8 @@ dev:
     {{portkey_env}}
     env $PKENV uv run {{run_extras}} python -m server.kernel_server --port {{kernel_port}} &
     KERNEL_PID=$!
-    trap 'echo; echo "■ stopping…"; kill $KERNEL_PID 2>/dev/null || true; \
-          lsof -ti:{{kernel_port}} | xargs kill 2>/dev/null || true' INT TERM EXIT
+    trap 'echo; echo "■ stopping…"; pkill -P $KERNEL_PID 2>/dev/null || true; \
+          kill $KERNEL_PID 2>/dev/null || true' INT TERM EXIT
     printf "  waiting for the kernel"
     for i in $(seq 1 60); do
         curl -s -o /dev/null "http://localhost:{{kernel_port}}/" && break
@@ -116,16 +128,18 @@ kernel:
 ui:
     DANDELION_ALLOWED_HOSTS="{{tailnet_host}}" DANDELION_TRUST_TAILNET="{{trust_tailnet}}" DANDELION_TARGET=kernel DANDELION_PORT={{ui_port}} uv run {{run_extras}} python -m dandelion.cli serve
 
-# `just backup ~/pCloud/` writes a timestamped archive there; API keys are left
+# `just backup "~/pCloud Drive/Backups"` writes a timestamped archive there; API keys are left
 # out unless you pass --with-secrets.
 # Pack all local data (notebooks, papers, recall, libraries, blog) into one .tar.gz
+[positional-arguments]
 backup *args:
-    uv run python -m dandelion.cli backup {{args}}
+    uv run python -m dandelion.cli backup "$@"
 
 # Stop the app first (`just stop`); existing files are kept unless --force.
 # Unpack a backup into this install
+[positional-arguments]
 restore archive *args:
-    uv run python -m dandelion.cli restore {{archive}} {{args}}
+    uv run python -m dandelion.cli restore "$@"
 
 # Run the test suite.
 test:
@@ -169,10 +183,17 @@ doctor:
 # Stop the app — the kernel server and the UI (pairs with `just start`).
 stop:
     #!/usr/bin/env bash
+    # Only the process that listens (not a browser connected to it), and only if it is ours.
     for p in {{kernel_port}} {{ui_port}}; do
-        pids=$(lsof -ti:$p 2>/dev/null || true)
-        [ -n "$pids" ] && { echo "$pids" | xargs kill 2>/dev/null || true; echo "stopped :$p"; } \
-                       || echo ":$p already free"
+        found=0
+        for pid in $(lsof -ti "tcp:$p" -sTCP:LISTEN 2>/dev/null); do
+            found=1
+            case "$(ps -o command= -p "$pid")" in
+                *server.kernel_server*|*dandelion*) kill "$pid" 2>/dev/null && echo "stopped :$p";;
+                *) echo ":$p is used by another program (pid $pid), left alone";;
+            esac
+        done
+        [ $found = 1 ] || echo ":$p already free"
     done
 
 # Build a double-click "Dandelion.app" launcher (starts servers, opens browser).
@@ -203,8 +224,13 @@ app:
     UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
     LOG="$HOME/Library/Logs/Dandelion"; mkdir -p "$LOG"
     cd "$PROJ" || exit 1
-    up(){ curl -s -o /dev/null "http://localhost:$1/" 2>/dev/null; }
+    up_ui(){ curl -s -m 5 "http://localhost:$1/settings" 2>/dev/null | grep -q "<title>Settings · Dandelion"; }
+    up_kernel(){ [ "$(curl -s -m 5 "http://localhost:$1/test_route" 2>/dev/null)" = here ]; }
     KPID=""; UPID=""
+    if ! up_ui 8000 && lsof -ti tcp:8000 -sTCP:LISTEN >/dev/null 2>&1; then
+        osascript -e 'display alert "Dandelion did not start" message "Port 8000 is used by another program. Stop it and try again."'
+        exit 1
+    fi
     # 1) kernel server on :5055 (start only if not already up).
     # Codex-via-Portkey (see the justfile's portkey_env): GUI apps don't source
     # .zshrc, so pull PORTKEY_API_KEY from ~/.secrets.env before checking it.
@@ -213,16 +239,16 @@ app:
     if [ -n "${PORTKEY_API_KEY:-}" ]; then
         PKENV="OPENAI_BASE_URL=https://api.portkey.ai/v1 OPENAI_API_KEY=$PORTKEY_API_KEY OPENAI_MODEL=${OPENAI_MODEL:-gpt-5.5}"
     fi
-    if ! up 5055; then
+    if ! up_kernel 5055; then
         nohup env $PKENV "$UV" run {{run_extras}} python -m server.kernel_server --port 5055 \
             >"$LOG/kernel.log" 2>&1 & KPID=$!
-        for i in $(seq 1 120); do up 5055 && break; sleep 0.5; done
+        for i in $(seq 1 120); do up_kernel 5055 && break; sleep 0.5; done
     fi
     # 2) UI on :8000 — after the kernel, so it connects live (not the mock)
-    if ! up 8000; then
+    if ! up_ui 8000; then
         nohup env DANDELION_TARGET=kernel DANDELION_PORT=8000 "$UV" run {{run_extras}} python -m dandelion.cli serve \
             >"$LOG/ui.log" 2>&1 & UPID=$!
-        for i in $(seq 1 60); do up 8000 && break; sleep 0.5; done
+        for i in $(seq 1 60); do up_ui 8000 && break; sleep 0.5; done
     fi
     # The servers keep running in the background (nohup); the launcher opens the
     # browser and exits. Stop everything with `just stop`. (We don't tie shutdown
