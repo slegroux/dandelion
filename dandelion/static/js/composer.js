@@ -198,3 +198,10 @@ window.__askComposer = function(text){
   if(document.getElementById('msgType').value === 'code') _initComposerCM();  // sticky Code mode
   else ta.focus();
 })();
+
+// No Shift key on a phone's keyboard: there the Send button is the way.
+(function(){
+  var ta = document.getElementById('composerInput');
+  try { if(ta && window.matchMedia('(hover: none)').matches) ta.placeholder = 'Ask, write code, or add a note…'; }
+  catch(e){}
+})();

@@ -63,10 +63,12 @@ window.toggleCol = function(cls, key){
   // would land every phone visit on the dialog list instead of the notebook.
   // Default it hidden there; desktop is unchanged. Only the DEFAULT moves — an
   // explicit toggle is still remembered per device via localStorage.
-  var narrow = false;
-  try { narrow = window.matchMedia('(max-width: 700px)').matches; } catch(e){}
-  restore('dandelion_toc', 'toc-open', true);          // TOC default open
-  restore('dandelion_noside', 'no-side', narrow);      // dialogs: shown on desktop, hidden on phone
+  // A phone on its side is wide enough for the columns but has no room to spare, so
+  // it starts with both panels closed too; a tablet starts without the contents list.
+  function mq(q){ try { return window.matchMedia(q).matches; } catch(e){ return false; } }
+  var phone = mq('(max-width: 700px)') || mq('(hover: none) and (max-height: 500px)');
+  restore('dandelion_toc', 'toc-open', !phone && !mq('(max-width: 1000px)'));  // TOC default open
+  restore('dandelion_noside', 'no-side', phone);       // dialogs: shown on desktop, hidden on phone
   restore('dandelion_nopaper', 'no-paper', false);     // paper viewer default shown
   restore('dandelion_paperhidden', 'paper-collapsed', false);  // paper text default shown
   window.syncToggles();

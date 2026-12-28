@@ -2172,7 +2172,10 @@ def Composer():
                      title="Shift+Enter sends · Enter adds a newline · Tab switches Ask AI / Code / Note"),
             Div(
                 Div(mode("prompt", "Ask AI"), mode("code", "Code"),
-                    mode("note", "Note"), cls="modes", id="modeChips"),
+                    mode("note", "Note"), cls="modes", id="modeChips",
+                    # Keep the text box focused: on a phone, losing it folds the row
+                    # below, which moves the chips from under the finger mid-tap.
+                    onmousedown="event.preventDefault()"),
                 Div(ModeSelect(), ModelSelect(),
                     Button(_icon("send", 16), cls="send", type="button", title="Send  (Shift+Enter)",
                            onclick="_submitComposer()"),
