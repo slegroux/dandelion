@@ -160,9 +160,19 @@ def cell(pg, n: int):
     return pg.locator("#" + rows.nth(n).get_attribute("id"))
 
 
+def more(row):
+    """Opens the cell's ⋯ menu."""
+    row.hover()
+    row.locator("summary[title='More actions']").click()
+    return row.locator(".more-menu")
+
+
 def press(row, name: str) -> None:
     row.hover()
-    row.locator(".cell-actions").get_by_role("button", name=name, exact=True).first.click()
+    b = row.locator(".cell-actions").get_by_role("button", name=name, exact=True)
+    if not b.count():                                        # hidden until the menu opens
+        b = more(row).get_by_role("button", name=name, exact=True)
+    b.first.click()
 
 
 # ---- steps --------------------------------------------------------------------
@@ -233,7 +243,7 @@ def the_ai_answers_and_its_code_becomes_a_cell(pg, w):
     expect(cell(pg, 0).locator(".answer .streaming")).to_have_count(0)
     pg.reload()
     expect(cell(pg, 0).locator(".answer")).to_contain_text("answer = 42")      # it was saved
-    press(cell(pg, 0), "Split to code")
+    press(cell(pg, 0), "Add code as cells")
     expect(pg.locator("#stream .row.code")).to_have_count(1)
     send(pg, "FAIL please", "prompt")
     expect(cell(pg, -1).locator(".answer")).to_contain_text("not signed in")
@@ -255,8 +265,8 @@ def an_open_editor_survives_a_run_that_ends(pg, w):
     expect(ta).to_be_focused()
     pg.keyboard.type("N")                                    # the cursor is where it was
     expect(ta).to_have_value("typed while it runNs")
-    press(cell(pg, 1), "Pin")
-    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    press(cell(pg, 1), "Always include")
+    expect(cell(pg, 1).locator(".cell-state")).to_have_text("always included")
     expect(ta).to_have_value("typed while it runNs")
     press(cell(pg, 0), "Save")
     expect(cell(pg, 0).locator(".note-view")).to_have_text("typed while it runNs")
@@ -270,8 +280,8 @@ def an_open_code_editor_survives_too(pg, w):
     cell(pg, 0).locator(".clickedit").click()
     expect(cell(pg, 0).locator(".CodeMirror-focused")).to_have_count(1)
     pg.keyboard.type(" + 41; print(a)")
-    press(cell(pg, 1), "Pin")
-    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    press(cell(pg, 1), "Always include")
+    expect(cell(pg, 1).locator(".cell-state")).to_have_text("always included")
     expect(cell(pg, 0).locator(".CodeMirror")).to_have_count(1)
     expect(cell(pg, 0).locator(".CodeMirror-code")).to_contain_text("a = 1 + 41; print(a)")
     cell(pg, 0).locator(".CodeMirror").click()
@@ -282,7 +292,7 @@ def an_open_code_editor_survives_too(pg, w):
     expect(cell(pg, 1).locator(".CodeMirror-focused")).to_have_count(1)
     pg.keyboard.type("  # more")
     row = cell(pg, 1)
-    row.locator("summary[title^='Change cell type']").click()
+    more(row)
     row.locator(".type-menu").get_by_role("button", name="Note", exact=True).click()
     expect(cell(pg, 1).locator("textarea.cell-edit:not(.code-edit)")).to_have_value("b = 1  # more")
 
@@ -296,14 +306,14 @@ def an_edited_answer_survives(pg, w):
     cell(pg, 0).locator(".answer .clickedit").click()
     ta = cell(pg, 0).locator(".answer textarea")
     ta.fill("my own answer")
-    press(cell(pg, 1), "Pin")
-    expect(cell(pg, 1).get_by_role("button", name="Pinned")).to_have_count(1)
+    press(cell(pg, 1), "Always include")
+    expect(cell(pg, 1).locator(".cell-state")).to_have_text("always included")
     expect(ta).to_have_value("my own answer")
     ta.press("Escape")
     expect(cell(pg, 0).locator(".answer .bubble")).to_have_text("my own answer")
     cell(pg, 0).locator(".answer .clickedit").click()
     cell(pg, 0).locator(".answer textarea").fill("```python\nmine = 1\n```")
-    press(cell(pg, 0), "Split to code")                      # works on what is typed
+    press(cell(pg, 0), "Add code as cells")                      # works on what is typed
     expect(pg.locator("#stream .row")).to_have_count(3)
     expect(cell(pg, 1)).to_contain_text("mine = 1")
 
@@ -360,8 +370,8 @@ def a_long_run_does_not_freeze_the_page(pg, w):
     send(pg, "aside", "note")
     send(pg, "import time\nfor i in range(400): time.sleep(0.05)", "code")
     for i in range(8):                                       # each re-render reconnects the stream
-        press(cell(pg, 0), "Pinned" if i % 2 else "Pin")
-        expect(cell(pg, 0).get_by_role("button", name="Pin" if i % 2 else "Pinned", exact=True)).to_have_count(1)
+        press(cell(pg, 0), "Stop always including" if i % 2 else "Always include")
+        expect(cell(pg, 0).locator(".cell-state")).to_have_text("" if i % 2 else "always included")
     assert pg.evaluate("() => window.__streams.length") == 1
     t = time.monotonic()
     pg.evaluate("() => fetch('/lease/status').then(r => r.text())")
@@ -413,7 +423,7 @@ def copy_menu_insert_delete_undo(pg, w):
     send(pg, "copy me", "note")
     row = cell(pg, 0)
     row.hover()
-    row.locator("summary[title^='Copy this cell']").click()
+    more(row).locator("summary[title^='Copy this cell']").click()
     row.locator(".copy-menu").get_by_role("button", name=target, exact=True).click()
     expect(pg.locator("#flash")).to_contain_text("Copied")
     cell(pg, 0).locator(".who .tag").click()                 # select it, then the shortcuts
@@ -436,6 +446,7 @@ def restart_clears_the_variables(pg, w):
     new_dialog(pg, w)
     send(pg, "q = 1", "code")
     pg.once("dialog", lambda d: d.accept())
+    pg.locator("summary[title=More]").click()
     pg.locator("button[title^='Restart the kernel']").click()
     expect(pg.locator("#flash")).to_contain_text("restarted")
     send(pg, "'q' in globals()", "code")
@@ -524,6 +535,29 @@ def a_lost_connection_loses_no_text(pg, w):
 
 
 @step
+def a_newcomer_tries_an_example_and_the_menus(pg, w):
+    new_dialog(pg, w)
+    pg.get_by_role("button", name="Understand attention").click()
+    expect(pg.locator("#composerInput")).to_have_value(re.compile("attention"))
+    pg.get_by_role("button", name="Plot a wave").click()
+    expect(pg.locator("#msgType")).to_have_value("code")
+    expect(pg.locator("#stream .row")).to_have_count(0)      # only filled in, not sent
+    pg.locator(".composer .send").click()
+    expect(cell(pg, 0).locator("img.cell-img")).to_be_visible(timeout=90000)   # the first plot builds a font cache
+    press(cell(pg, 0), "Hide from AI")
+    expect(cell(pg, 0).locator(".cell-state")).to_have_text("hidden from AI")
+    press(cell(pg, 0), "Show to AI")
+    expect(cell(pg, 0).locator(".cell-state")).to_have_text("")
+    menu = more(cell(pg, 0))
+    expect(menu).to_be_in_viewport()
+    pg.keyboard.press("Escape")                              # closed by Esc, and by a click elsewhere
+    expect(menu).to_be_hidden()
+    more(cell(pg, 0))
+    pg.locator(".topbar .title-form").click()
+    expect(menu).to_be_hidden()
+
+
+@step
 def a_phone_shows_every_control(pg, w):
     name = new_dialog(pg, w)
     ctx = pg.context.browser.new_context(viewport={"width": 375, "height": 700}, has_touch=True, is_mobile=True)
@@ -533,6 +567,7 @@ def a_phone_shows_every_control(pg, w):
     def fits(where: str) -> None:
         cut = ph.evaluate("""() => { const w = document.documentElement.clientWidth;
             const bad = [...document.querySelectorAll('.topbar *, .composer *, .export[open] *')].filter(e => {
+                if (e.closest('.CodeMirror') && !e.matches('.CodeMirror')) return false;    // it scrolls inside
                 const b = e.getBoundingClientRect();
                 return b.width && b.height && (b.right > w + 1 || b.left < -1); });
             if (document.documentElement.scrollWidth > w) bad.push(document.documentElement);
@@ -548,7 +583,7 @@ def a_phone_shows_every_control(pg, w):
             fits(f"{width} px")
         ph.set_viewport_size({"width": 375, "height": 700})
         ph.goto(f"{w.base}/open?dialog={name}")
-        for title in ("Open a source", "Export this dialog"):
+        for title in ("Open a source", "Export this dialog", "More"):
             menu = ph.locator(f"summary[title^='{title}']")
             menu.tap()
             fits(title)
@@ -557,12 +592,21 @@ def a_phone_shows_every_control(pg, w):
         expect(ph.locator(".side")).to_be_visible()
         expect(ph.locator(".main")).to_be_hidden()
         ph.locator("#tgl-side").tap()
+        ph.locator("#modeChips .mode[data-val=prompt]").tap()
         ph.locator("#composerInput").tap()
         fits("writing")
         ph.locator("#modeChips .mode[data-val=note]").tap()
         ph.locator("#composerInput").fill("from my phone")
         ph.locator(".composer .send").tap()
         expect(cell(ph, 0).locator(".note-view")).to_have_text("from my phone")
+        send_from = ph.locator(".composer .send")
+        for i in range(4):                                   # the last cell sits low on the screen
+            ph.locator("#composerInput").fill(f"note {i}")
+            send_from.tap()
+            expect(ph.locator("#stream .row:not(#pending-spinner)")).to_have_count(i + 2)
+        cell(ph, -1).locator(".tag").tap()
+        cell(ph, -1).locator("summary[title='More actions']").tap()
+        expect(cell(ph, -1).locator(".more-menu").get_by_role("button", name="Delete")).to_be_in_viewport(ratio=1)
         ph.goto(f"{w.base}/settings")
         fits("settings")
     finally:

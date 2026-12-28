@@ -105,7 +105,7 @@
       if(!k.dirty && row.getAttribute('data-rev') !== k.rev) return;   // changed meanwhile: show it
       var view = row.querySelector('.clickedit:not(.bubble)'), head = row.querySelector('.who');
       if(!view || !head){ if(k.dirty) orphan(k.ta.value); return; }
-      ['.cell-num', '.tok', '.cell-btn.ctx', '.cell-btn.pin'].forEach(function(s){
+      ['.cell-num', '.tok', '.cell-state', '.ins-item.ctx', '.ins-item.pin'].forEach(function(s){
         var a = k.head.querySelector(s), b = head.querySelector(s);
         if(a && b) a.replaceWith(b);
       });

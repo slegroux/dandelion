@@ -26,7 +26,7 @@ import anyio.to_thread
 from fasthtml.common import *
 from starlette.datastructures import UploadFile
 
-from .targets import (get_target, list_targets, list_models,
+from .targets import (get_target, list_targets, list_models, target_label,
                       effective_default_model)
 from .client import (connect, save_failure, build_context, collect_images, count_image_outputs,
                      est_tokens, _InMemoryBackend, MockBackend, HttpKernelBackend, KernelBusy)
@@ -696,7 +696,7 @@ def _icon(name, size=18):
 
 def TargetSwitcher():
     opts = [
-        Option(n, value=n, selected=(n == STATE["target_name"]))
+        Option(target_label(n), value=n, selected=(n == STATE["target_name"]))
         for n in list_targets()
     ]
     live = getattr(STATE["backend"], "live", False)
@@ -706,7 +706,7 @@ def TargetSwitcher():
              title="live: connected to the kernel" if live else "mock: no server reachable"),
         Form(
             Select(*opts, name="target", cls="tsel",
-                   title="Where code runs — switch between laptop and H100",
+                   title="Where your code runs",
                    onchange="this.form.submit()"),
             method="post", action="/switch",
         ),
@@ -909,21 +909,16 @@ def _insert_menu(mid):
                      title="Insert a cell  ·  a = above, b = below")
 
 
-def _type_menu(m):
-    """⇆ dropdown: convert this cell to Code / Note / Ask AI (y / m / i shortcuts)."""
-    mid = m.id
-    def item(t, label):
-        cur = (t == m.msg_type)
-        return _stream_btn(label, "/cell/type", cls="ins-item" + (" cur" if cur else ""),
-                           vals={"id": mid, "msg_type": t})
-    return _dropdown(_icon("swap", 15), Span("Cell type", cls="ins-col-head"),
-                     item("code", "Code"), item("note", "Note"), item("prompt", "Ask AI"),
-                     title="Change cell type  ·  y = Code, m = Note, i = Ask AI",
-                     menu_cls="type-menu")
+def _type_items(m):
+    """Convert this cell to Code / Note / Ask AI (y / m / i shortcuts)."""
+    return Div(*[_stream_btn(label, "/cell/type", cls="ins-item" + (" cur" if t == m.msg_type else ""),
+                             vals={"id": m.id, "msg_type": t}, title=f"Turn this cell into {label}  ·  {key}")
+                 for t, label, key in (("code", "Code", "y"), ("note", "Note", "m"), ("prompt", "Ask AI", "i"))],
+               cls="more-types")
 
 
 def _copy_menu(mid):
-    """⧉ dropdown: copy this cell into another dialog (appended at its end). Lists
+    """Submenu: copy this cell into another dialog (appended at its end). Lists
     every other dialog; hidden entirely when there's nowhere to copy to."""
     backend = STATE["backend"]
     others = [d for d in (backend.list_dialogs() or []) if d != cur("dialog")]
@@ -931,7 +926,7 @@ def _copy_menu(mid):
         return None
     # The list is fetched when the menu opens: every dialog in every cell's menu made up
     # most of the page (4 MB with 120 cells and 150 dialogs).
-    return _dropdown(_icon("copy", 15), Span("Copy to dialog", cls="ins-col-head"),
+    return _dropdown("Copy to dialog ▸",
                      Div(hx_get=f"/cell/copy-menu?id={mid}", hx_swap="outerHTML",
                          hx_trigger="toggle once from:closest details"),
                      title="Copy this cell into another dialog", menu_cls="type-menu copy-menu")
@@ -968,50 +963,55 @@ def _lib_menu(m):
         Button("Tag", cls="cell-btn run", type="submit"),
         hx_post="/cell/export-to", hx_target="#stream", hx_swap="outerHTML",
         cls="lib-form")
-    label = f"Lib: {cur_lib}" if cur_lib else "Lib ▾"
+    label = f"In library {cur_lib} ▸" if cur_lib else "Add to a library ▸"
     return _dropdown(label, form, title="Tag this cell into a library", menu_cls="ins-menu")
 
 
-def _ctx_buttons(m, num=None):
-    """Type / Insert / Copy / Export / Lib / Mute / Above / Pin / Delete — in both rendered
-    and edit modes. Code cells also get an Export toggle (`#| export`) and, when
-    libraries exist, a Lib picker (`#| export <lib>:<module>`)."""
+def _more_menu(m, num=None, editing=False):
+    """⋯ dropdown: everything a cell can do besides run and insert, in plain words.
+    The states it sets (hidden from the AI, always included, in the package) show in the cell's header."""
     mid = m.id
-    exported = m.msg_type == "code" and export.has_export(m.content)
-    btns = []
+    item = lambda label, post, cls="", **kw: _stream_btn(
+        label, post, cls=f"ins-item {cls}".strip(), **kw)
+    head = lambda text: Span(text, cls="ins-col-head")
+    code = []
     if m.msg_type == "code":
-        btns.append(_stream_btn(
-            "Exported" if exported else "Export", "/cell/export",
-            cls="cell-btn exp" + (" on" if exported else ""), vals={"id": mid},
-            title="Toggle whether this cell is tangled into the exported package (#| export)"))
-        lib_menu = _lib_menu(m)
-        if lib_menu is not None:
-            btns.append(lib_menu)
-    copy_menu = _copy_menu(mid)
-    can_bulk = hasattr(STATE["backend"], "set_muted_above")
-    above_menu = [] if num is None or num <= 1 or not can_bulk else [_dropdown(
-        "Above ▾",
-        _stream_btn("Start fresh here", "/cell/mute-above", cls="ins-item",
-                    vals={"id": mid, "muted": "1"},
-                    title="Mute every cell above this one (pinned cells stay)"),
-        _stream_btn("Unmute all above", "/cell/mute-above", cls="ins-item",
-                    vals={"id": mid, "muted": "0"},
-                    title="Unmute every cell above this one (including ones you muted yourself)"),
-        title="Bulk mute or unmute the cells above this one", menu_cls="type-menu")]
-    return [
-        _type_menu(m),
-        _insert_menu(mid),
-    ] + ([copy_menu] if copy_menu else []) + btns + [
-        _stream_btn("Muted" if m.muted else "In context", "/cell/mute",
-                    cls="cell-btn ctx" + (" off" if m.muted else ""), vals={"id": mid},
-                    title="Toggle whether this cell is sent to the AI as notebook context"),
-    ] + above_menu + [
-        _stream_btn("Pinned" if m.pinned else "Pin", "/cell/pin",
-                    cls="cell-btn pin" + (" on" if m.pinned else ""), vals={"id": mid},
-                    title="Pin this cell so it stays in context even when older cells are trimmed"),
-        _stream_btn("Delete", "/cell/delete", cls="cell-btn del", vals={"id": mid},
-                    confirm="Delete this cell?"),
-    ]
+        if not editing and not _is_exercise(m.content):
+            code.append(item("Make an exercise from it", "/cell/fade", "fade", vals={"id": mid, "level": 1},
+                             title="Add a fill-in-the-blank version of this code below"))
+        exported = export.has_export(m.content)
+        code.append(item("Remove from exported package" if exported else "Add to exported package",
+                         "/cell/export", "exp" + (" on" if exported else ""), vals={"id": mid},
+                         title="Python package (.zip) export takes the cells marked #| export"))
+        code.append(_lib_menu(m))
+    above = []
+    if num is not None and num > 1 and hasattr(STATE["backend"], "set_muted_above"):
+        above = [item("Hide all cells above", "/cell/mute-above", vals={"id": mid, "muted": "1"},
+                      title="Start fresh here: the AI no longer sees the cells above (always-included cells stay)"),
+                 item("Show all cells above", "/cell/mute-above", vals={"id": mid, "muted": "0"},
+                      title="The AI sees every cell above again, including ones you hid yourself")]
+    return _dropdown(
+        "⋯", head("Turn into"), _type_items(m),
+        head("What the AI sees"),
+        item("Show to AI" if m.muted else "Hide from AI", "/cell/mute",
+             "ctx" + (" off" if m.muted else ""), vals={"id": mid},
+             title="Whether this cell is sent along with your questions"),
+        item("Stop always including" if m.pinned else "Always include", "/cell/pin",
+             "pin" + (" on" if m.pinned else ""), vals={"id": mid},
+             title="Keep sending this cell even when older cells are left out to save room"),
+        *above,
+        head("Cell"), _link_btn(m), _copy_menu(mid), *code,
+        item("Delete", "/cell/delete", "del", vals={"id": mid}, confirm="Delete this cell?"),
+        title="More actions", menu_cls="type-menu more-menu")
+
+
+def _cell_state(m):
+    """What the ⋯ menu has set on this cell, in words. Always there, so drafts.js can
+    refresh it in an open editor's header."""
+    return Span(" · ".join(filter(None, (
+        "hidden from AI" if m.muted else "", "always included" if m.pinned else "",
+        "in package" if m.msg_type == "code" and export.has_export(m.content) else ""))),
+        cls="cell-state")
 
 
 def _model_label(mid: str | None, default: str | None = None) -> str:
@@ -1084,10 +1084,8 @@ def _head(m, primary, num=None, show_actions=False):
         bits.append(Span("", cls="sec-count", style="display:none"))
     bits += [Span("⠿", cls="drag-handle", title="Drag to reorder"),
              Span(_TAG[m.msg_type], cls="tag")]
-    if m.msg_type == "code":
-        bits.append(Span(m.id, cls="muted small cid"))
-    bits.append(_tok_badge(m))
-    bits.append(Div(*primary, _link_btn(m), *_ctx_buttons(m, num),
+    bits += [_cell_state(m), _tok_badge(m)]
+    bits.append(Div(*primary, _insert_menu(m.id), _more_menu(m, num, editing=show_actions),
                     cls="cell-actions" + (" show" if show_actions else "")))
     return Div(*bits, cls="who")
 
@@ -1096,7 +1094,7 @@ def _link_btn(m):
     """🔗 Copy a #reference to this cell — SolveIt's `#_msgid` anchor. It's the exact
     string you paste into a note or prompt (same dialog) to render a clickable link
     here; prefix a dialog path (`#folder/dlg/_id`) to reference it from elsewhere."""
-    return Button(_icon("link", 15), type="button", cls="cell-btn link", title="Copy a #link to this cell",
+    return Button("Copy link", type="button", cls="ins-item link", title="Copy a #link to this cell",
                   onclick="_copyMsgLink(this)", **{"data-anchor": f"#{m.id}"})
 
 
@@ -1233,7 +1231,7 @@ def MsgRow(m, num=None):
                     onclick=(f"_showCellSpinner('{m.id}')" if m.msg_type == "prompt" else None))]
     if m.msg_type == "prompt" and _answer_code_blocks(m.output):
         primary.append(_stream_btn(
-            "Split to code", "/cell/split", vals={"id": m.id},
+            "Add code as cells", "/cell/split", vals={"id": m.id},
             title="Extract the answer's code blocks into runnable code cells below"))
     if m.msg_type == "code":
         primary += _fade_buttons(m)
@@ -1252,9 +1250,9 @@ def _text_rev(text: str | None) -> str:
 
 
 def _fade_buttons(m):
-    """Faded-scaffolding (F6) cell-toolbar affordance, mirroring "Split to code".
+    """Faded-scaffolding (F6) cell-toolbar affordance, mirroring "Add code as cells".
 
-    A worked code cell gets "Fade to exercise" (→ level-1 exercise below). A cell
+    A worked code cell gets "Make an exercise from it" in its ⋯ menu. A cell
     that is already a faded exercise gets a fade stepper (Show worked / Fill-in /
     From scratch) plus "Ask AI to check" — all re-run `/cell/fade` (or `/cell/check`)."""
     if _is_exercise(m.content):
@@ -1267,9 +1265,7 @@ def _fade_buttons(m):
             _stream_btn("Ask AI to check", "/cell/check", cls="cell-btn", vals={"id": m.id},
                         title="Ask the AI to compare your attempt to the worked solution and hint"),
         ]
-    return [_stream_btn(
-        "Fade to exercise", "/cell/fade", cls="cell-btn fade", vals={"id": m.id, "level": 1},
-        title="Turn this worked code into a fill-in-the-blank exercise below")]
+    return []
 
 
 def _cell_edit(m, num=None, focus_start: bool = False, fresh: bool = False):
@@ -2068,6 +2064,14 @@ def _ctx_meter(msgs):
                      "Max-plan CLI reports this session would bill at API rates")
 
 
+# (label, composer mode, text) offered on an empty dialog; clicking only fills the box.
+_EXAMPLES = (
+    ("Plot a wave", "code", "import numpy as np\nimport matplotlib.pyplot as plt\n\n"
+                            "x = np.linspace(0, 10, 200)\nplt.plot(x, np.sin(x));"),
+    ("Understand attention", "prompt", "Help me understand attention in transformers, one small step at a time."),
+)
+
+
 def Stream():
     msgs = STATE["backend"].messages(cur("dialog"))
     editing = pop_cur("editing", None)            # a just-inserted cell opens in edit mode (one-shot)
@@ -2082,13 +2086,17 @@ def Stream():
                     "'.composer .CodeMirror');if(c&&c.CodeMirror)c.CodeMirror.focus();else{{var t="
                     "document.getElementById('composerInput');if(t)t.focus();}}}},0);")
         inner = Div(Div(
-            Div("An empty dialog", cls="empty-title"),
-            Div("Work in small steps: write a little code, run it, look at the result, "
-                "and ask the AI when you're stuck.", cls="empty-sub"),
-            Div(start("prompt", "sparkle", "Ask AI", "Think it through together"),
-                start("code", "code", "Code", "Runs on the live kernel"),
-                start("note", "note", "Note", "Markdown, headings, math"),
+            Div("What would you like to work on?", cls="empty-title"),
+            Div("A dialog is one page of code, notes and questions to the AI. "
+                "Work in small steps, and ask when you're stuck.", cls="empty-sub"),
+            Div(start("prompt", "sparkle", "Ask AI", "Get a hint or an explanation"),
+                start("code", "code", "Code", "Write Python and run it"),
+                start("note", "note", "Note", "Write down what you learn"),
                 cls="start-grid"),
+            Div(Span("Or try an example:", cls="muted"),
+                *[Button(label, type="button", cls="example", title="Puts it in the box below; nothing is sent yet",
+                         onclick=f"__fillComposer({json.dumps(mode)},{json.dumps(text)})")
+                  for label, mode, text in _EXAMPLES], cls="examples"),
             cls="empty"), cls="wrap")
     else:
         rows = [
@@ -2133,15 +2141,37 @@ COMPOSER_JS = _static_text("js/composer.js")
 STREAM_SEL_JS = _static_text("js/stream_sel.js")
 
 
+def _usable(mid: str) -> bool:
+    """Whether this machine can reach the model: its command-line tool is installed, or
+    its API key is set. A model we know nothing about counts as usable."""
+    if mid in CODEX_CLI_MODELS:
+        return codex_cli.codex_bin() is not None
+    if mid in CLI_MODELS:
+        return claude_cli.claude_bin() is not None
+    if mid in secrets_store.PROVIDERS:
+        return bool(secrets_store.key_for_model(mid))
+    return True
+
+
 def ModelSelect():
-    opts = [
-        Option(m["label"], value=m["id"], selected=(m["id"] == STATE["model"]))
-        for m in list_models()
-    ]
+    """The models that can answer from here, the usual one of each family first. Settings
+    lists them all. With the kernel elsewhere its keys are unknown, so nothing is left out."""
+    models = list_models()
+    target = getattr(STATE["backend"], "target", None)
+    if getattr(target, "backend", "kernel") == "kernel" and not getattr(target, "is_remote", False):
+        some = [m for m in models if _usable(m["id"])]
+        if some:
+            models = [m for m in models if m in some or m["id"] == STATE["model"]]
+    usual = lambda m: m["id"].endswith("-high") or not _is_subscription_model(m["id"])
+    opts = lambda ms: [Option(m["label"], value=m["id"], selected=(m["id"] == STATE["model"])) for m in ms]
+    first, rest = [m for m in models if usual(m)], [m for m in models if not usual(m)]
+    groups = [Optgroup(*opts(ms), label=label) for label, ms in (
+        ("Models", first), ("Faster (low) or deeper (max)", rest)) if ms]
     # Submitted with the send form (name="model"); also persisted on change via
     # hx_post so the picker is authoritative even without sending — a re-run of an
     # existing cell reads STATE["model"], not the composer form.
-    return Select(*opts, name="model", cls="msel", title="AI model for Ask AI",
+    return Select(*groups, name="model", cls="msel",
+                  title="Which AI answers. Models that need a sign-in or a key appear once set up in Settings.",
                   hx_post="/model/select", hx_trigger="change", hx_swap="none")
 
 
@@ -2149,10 +2179,12 @@ def ModeSelect():
     """The SolveIt AI mode — how the assistant should respond (learning/concise/
     standard). Submitted with the send form (name="ai_mode") and remembered."""
     cur = STATE.get("ai_mode", DEFAULT_MODE)
-    opts = [Option(label, value=mid, selected=(mid == cur)) for mid, label in AI_MODES]
+    says = {"learning": "hints", "concise": "short", "standard": "full"}
+    opts = [Option(f"{label} · {says[mid]}" if mid in says else label, value=mid, selected=(mid == cur))
+            for mid, label in AI_MODES]
     return Select(*opts, name="ai_mode", cls="msel",
-                  title="AI mode — learning asks guiding questions; concise is terse; "
-                        "standard answers fully")
+                  title="How the AI answers. Learning: hints and questions, so you work it out. "
+                        "Concise: short answers. Standard: full answers.")
 
 
 def Composer():
@@ -2285,7 +2317,7 @@ def _data_folder_card(msg=None):
         (Div("⚠ ", refused, cls="banner") if refused else ""),
         (Div(lease, cls="muted small") if (lease := datadir.lease_status()) and not refused else ""),
         (Div(msg[1], cls="saved" if msg[0] else "banner") if msg else ""),
-        Form(
+        Details(Summary("Change folder…"), Form(
             Input(type="text", name="path", placeholder="/absolute/path/to/folder",
                   value=str(datadir.read_pointer() or ""), disabled=env, cls="keyinput",
                   aria_label="Data folder"),
@@ -2301,7 +2333,7 @@ def _data_folder_card(msg=None):
             Button("Back to the default", cls="save-btn", type="submit", name="action",
                    value="clear", disabled=env or src != "pointer"),
             method="post", action="/settings/data-folder",
-        ))
+        ), cls="data-change", open=bool(msg or pending or refused)))
 
 
 def SettingsPage(saved=False, data_msg=None):
@@ -2393,21 +2425,21 @@ def SettingsPage(saved=False, data_msg=None):
                 Div("Subscription", Span(" · sign in, no key, uses your plan", cls="muted"),
                     cls="settings-h"),
                 *plan_cards,
-                _data_folder_card(data_msg),
                 Form(
+                    Div("Default model", cls="settings-h"),
+                    Div(Select(*groups, name="default_model", id="default_model",
+                               aria_label="Default model", cls="keyinput"),
+                        cls="prov-card"),
                     Div("API keys", Span(" · billed per token", cls="muted"), cls="settings-h"),
                     Div("Only needed for the models listed on each card. Keys are stored "
                         f"locally in {secrets_store.secrets_path()} (chmod 600) and never "
                         "committed; an env var of the same name overrides the file.",
                         cls="settings-intro"),
                     *rows,
-                    Div("Default model", cls="settings-h"),
-                    Div(Select(*groups, name="default_model", id="default_model",
-                               aria_label="Default model", cls="keyinput"),
-                        cls="prov-card"),
                     Button("Save", cls="save-btn", type="submit"),
                     method="post", action="/settings",
                 ),
+                _data_folder_card(data_msg),
                 cls="settings-wrap",
             ),
             cls="settings-page",
@@ -2470,8 +2502,8 @@ def LibrariesPage(result=None, saved=False):
             Div(*actions, cls="lib-actions", style="display:flex;gap:8px;margin-top:8px"),
             cls="prov-card"))
     if not cards:
-        cards = [Div("No libraries yet. Create one below, then tag code cells with the "
-                     "Lib picker (or type ", Code("#| export <name>:<module>"), ").",
+        cards = [Div("No libraries yet. Create one below, then tag code cells from "
+                     "their ⋯ menu (or type ", Code("#| export <name>:<module>"), ").",
                      cls="settings-intro")]
     add_form = Form(
         Span("New library", cls="ins-col-head"),
@@ -2731,7 +2763,7 @@ def Page():
                     TitleEditor(),
                     cls="topbar-left"),
                 Div(Details(
-                        Summary(_icon("source"), cls="gear icon-btn", title="Open a source — a PDF or a web page"),
+                        Summary(_icon("source"), Span("Open", cls="lbl"), cls="gear icon-btn", title="Open a source — a PDF or a web page"),
                         Form(
                             # Explicit button → input.click() rather than a label
                             # wrapping the hidden input: nested-label + display:none
@@ -2762,7 +2794,7 @@ def Page():
                             cls="src-form",
                             onsubmit="try{localStorage.removeItem('dandelion_nopaper')}catch(e){}"),
                         cls="export"),
-                    Details(Summary(_icon("download"), cls="gear icon-btn", title="Export this dialog"),
+                    Details(Summary(_icon("download"), Span("Export", cls="lbl"), cls="gear icon-btn", title="Export this dialog"),
                             Div(A("Jupyter notebook (.ipynb)", href="/export/ipynb"),
                                 A("Markdown (.md)", href="/export/md"),
                                 Form(Button("Export folder…", type="submit", cls="export-link",
@@ -2775,19 +2807,24 @@ def Page():
                                   title="Generate retrieval-practice questions from this dialog"),
                                 cls="export-menu"),
                             cls="export"),
-                    Button(_icon("runall"), cls="gear icon-btn", type="button",
+                    Button(_icon("runall"), Span("Run all", cls="lbl"), cls="gear icon-btn", type="button",
                            title="Run all code cells in this dialog, top to bottom",
                            hx_post="/cell/run-all", hx_target="#stream", hx_swap="outerHTML"),
-                    Button(_icon("restart"), cls="gear icon-btn", type="button",
-                           title="Restart the kernel — clear all variables for this dialog",
-                           hx_post="/kernel/restart", hx_target="#stream", hx_swap="outerHTML",
-                           **{"hx-confirm": "Restart the kernel? This clears all variables "
-                                            "defined in this dialog."}),
-                    Span(cls="tb-sep"),
-                    A(_icon("package"), href="/libraries", cls="gear icon-btn",
-                      title="Libraries — build Python packages from tagged cells"),
                     A(_icon("settings"), href="/settings", cls="gear icon-btn",
-                      title="Settings — API keys"),
+                      title="Settings — AI models, API keys, data folder"),
+                    Details(Summary("⋯", cls="gear icon-btn", title="More"),
+                            Div(Button("Restart Python", cls="export-link", type="button",
+                                       title="Restart the kernel — clear all variables for this dialog",
+                                       hx_post="/kernel/restart", hx_target="#stream", hx_swap="outerHTML",
+                                       **{"hx-confirm": "Restart Python? This clears all variables "
+                                                        "defined in this dialog. Your cells stay."}),
+                                A("Libraries", href="/libraries",
+                                  title="Build Python packages from tagged cells"),
+                                A("Guide", href=_GUIDE, target="_blank", rel="noopener"),
+                                A("Keyboard shortcuts", href=_GUIDE + "#keyboard-shortcuts-jupyter-style",
+                                  target="_blank", rel="noopener"),
+                                cls="export-menu"),
+                            cls="export"),
                     TargetSwitcher(),
                     cls="topbar-right"),
                 cls="topbar"),
@@ -2809,7 +2846,7 @@ def Page():
             Script("(function(){var s=document.getElementById('stream');if(s)history.replaceState("
                    "null,'','/open?dialog='+encodeURIComponent(s.getAttribute('data-dialog'))"
                    "+location.hash);})();"),
-            Script(src="/static/js/toc.js"), Script(src="/static/js/msglink.js")),
+            Script(src="/static/js/toc.js"), Script(src="/static/js/menus.js"), Script(src="/static/js/msglink.js")),
     )
 
 
@@ -2832,6 +2869,7 @@ try:
     _MARK_SVG = (Path(__file__).parent / "static" / "img" / "mark.svg").read_text()
 except OSError:
     _MARK_SVG = ""
+_GUIDE = "https://github.com/slegroux/dandelion/blob/main/docs/GUIDE.md"
 _LOCAL_HDRS = (
     Meta(charset="utf-8"),
     Meta(name="viewport", content="width=device-width, initial-scale=1, viewport-fit=cover"),
@@ -3956,6 +3994,8 @@ def cell_run_all():
     dialog = cur("dialog")
     for m in list(backend.messages(dialog)):
         if m.msg_type == "code":
+            with _STATE_LOCK:       # an earlier run of this cell must not save over this one
+                _RUN_CODE.pop(STATE["pending_run"].get((dialog, m.id)), None)
             backend.exec(dialog, m.id)
     return Stream()
 
@@ -4393,7 +4433,7 @@ def _fade_source(msgs, idx: int):
 @rt("/cell/fade", methods=["post"])
 def cell_fade(id: str, level: int = 1, draft: str = None):
     """Fade a worked code cell into a graded exercise — a cell TRANSFORM in the
-    same spirit as "Split to code" (`/cell/split`).
+    same spirit as "Add code as cells" (`/cell/split`).
 
     From a worked (non-exercise) code cell it inserts ONE derived exercise cell
     below at `level` (reusing the same `backend.insert` split uses); if an

@@ -717,17 +717,41 @@ def test_cell_mute_above_route_and_context_after_fresh_start():
     assert not (a.muted or c.muted)
 
 
-def test_above_dropdown_not_on_first_cell():
+def test_hide_cells_above_not_on_first_cell():
     import dandelion.app as app
     from fasthtml.common import to_xml
     m = Msg(id="_x", msg_type="note", content="hi")
-    assert "Start fresh here" not in to_xml(app.MsgRow(m, num=1))
+    assert "Hide all cells above" not in to_xml(app.MsgRow(m, num=1))
     html = to_xml(app.MsgRow(m, num=2))
-    assert "Start fresh here" in html and "Unmute all above" in html
-    assert "Mute every cell above this one (pinned cells stay)" in html
-    assert "including ones you muted yourself" in html
-    assert "Start fresh here" in to_xml(app._cell_edit(m, num=2))     # edit mode too
-    assert "Start fresh here" not in to_xml(app._cell_edit(m, num=1))
+    assert "Hide all cells above" in html and "Show all cells above" in html
+    assert "(always-included cells stay)" in html and "including ones you hid yourself" in html
+    assert "Hide all cells above" in to_xml(app._cell_edit(m, num=2))     # edit mode too
+    assert "Hide all cells above" not in to_xml(app._cell_edit(m, num=1))
+
+
+def test_cell_header_says_what_its_menu_set():
+    import dandelion.app as app
+    from fasthtml.common import to_xml
+    m = Msg(id="_x", msg_type="code", content="#| export\nx = 1", muted=True, pinned=True)
+    assert "hidden from AI · always included · in package" in to_xml(app._cell_state(m))
+    assert to_xml(app._cell_state(Msg(id="_y", msg_type="note", content="hi"))).count("·") == 0
+
+
+def test_model_picker_lists_what_can_answer_here(monkeypatch):
+    import dandelion.app as app
+    from fasthtml.common import to_xml
+    monkeypatch.setitem(app.STATE, "model", "claude-opus-high")
+    monkeypatch.setattr(app.codex_cli, "codex_bin", lambda: None)
+    monkeypatch.setattr(app.claude_cli, "claude_bin", lambda: "/bin/claude")
+    monkeypatch.setattr(app.secrets_store, "get_key", lambda env: None)
+    html = to_xml(app.ModelSelect())
+    assert "claude-sonnet-high" in html and "codex-" not in html and 'value="glm"' not in html
+    monkeypatch.setitem(app.STATE, "model", "glm")             # the one in use always shows
+    assert 'value="glm"' in to_xml(app.ModelSelect())
+    monkeypatch.setattr(app.claude_cli, "claude_bin", lambda: None)
+    monkeypatch.setattr(app.secrets_store, "get_key", lambda env: "k")
+    html = to_xml(app.ModelSelect())
+    assert 'value="glm"' in html and "claude-sonnet-high" not in html
 
 
 # ---- Claude via the `claude` CLI (subscription / Max plan) -----------------
@@ -1020,7 +1044,7 @@ def test_msgrow_includes_link_button():
     from dandelion.client import Msg
     app.STATE["dialog"] = "d"
     html = to_xml(app.MsgRow(Msg(id="_1234abcd", msg_type="note", content="hi"), num=1))
-    assert 'cls="cell-btn link"' in html or 'class="cell-btn link"' in html
+    assert 'class="ins-item link"' in html and "Copy link" in html
 
 
 def test_claude_cli_missing_binary_is_friendly(monkeypatch):

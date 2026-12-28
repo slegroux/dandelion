@@ -358,8 +358,8 @@ Every message is a live cell, like a notebook:
   answer. Click any cell to drop into a raw editor; **Save/Run/Ask** commits,
   **Cancel** discards. All rendering and highlighting is server-side (mistune +
   Pygments) so it works offline, no CDN.
-- **Run / re-run** — hover a cell for its **Run / In context / Pin / Delete**
-  controls, or press **Cmd/Ctrl+Enter** while editing. Code re-executes in the
+- **Run / re-run** — hover a cell for **Run**, **＋** (insert a cell) and **⋯**
+  (everything else: change type, what the AI sees, copy, delete), or press **Cmd/Ctrl+Enter** while editing. Code re-executes in the
   persistent kernel namespace; an *Ask AI* cell re-asks with the edited prompt.
 
 Edits and runs swap only the conversation (via htmx), so re-running a cell never
@@ -377,7 +377,7 @@ and still count toward the AI context (use **Mute** to drop a cell from context)
 #### Link to any cell
 
 Every cell has a stable id, and you can link to it. Hover a cell
-and click the **🔗** button to copy its **`#_<id>` anchor** (that's exactly the
+and choose **⋯ → Copy link** to copy its **`#_<id>` anchor** (that's exactly the
 string you paste to reference it — the copy button *is* the id-getter, so you
 never hunt for one).
 
@@ -415,8 +415,8 @@ The notebook has a **command mode** and an **edit mode**, like Jupyter:
 
 The **selected** cell shows a green bar on its left. Command-mode keys only fire
 when no editor or input is focused, so they never interrupt typing. Each cell's
-hover toolbar also has a **⇆ menu** to change its type and a **＋ menu** to
-insert **Code / Note / Ask AI** above or below — so the shortcuts are
+hover toolbar also has a **＋ menu** to insert **Code / Note / Ask AI** above or
+below, and **⋯ → Turn into** to change its type — so the shortcuts are
 discoverable. Converting a cell keeps its source text (a prompt's question
 becomes the new source) and clears any stale output.
 
@@ -450,16 +450,18 @@ To keep within the model's token window, context is managed two ways:
 - **Truncation (automatic)** — long outputs are middle-out truncated, and if the
   whole notebook exceeds a budget the **oldest** cells drop first (newest are most
   relevant). Tune with `DANDELION_CTX_OUT_TRUNC` and `DANDELION_CTX_MAX_CHARS`.
-- **Mute (manual)** — each cell has an **In context / Muted** toggle. Muting drops
+- **Hide from AI (manual)** — in each cell's **⋯** menu. Hiding (muting) a cell drops
   it from what the AI sees (it dims, but still runs) — the lever for steering
   context and staying under the limit.
 
 Each cell shows an estimated **token count**, and a live meter at the foot of the
 dialog reads out the total context (`AI context ≈ N tokens · M/K cells in`) — so
-you can see yourself approaching the limit. **Pin** a cell (toggle next to Mute)
-to keep it in context even when older cells are trimmed.
-The **Above ▾** menu on every cell but the first has **Start fresh here**, which mutes
-every cell above (pinned cells stay), and **Unmute all above**, which unmutes them all (including cells you muted one by one).
+you can see yourself approaching the limit. **Always include** (⋯ menu) pins a cell,
+so it stays in context even when older cells are trimmed.
+On every cell but the first, the **⋯** menu also has **Hide all cells above**, to start
+fresh from there (always-included cells stay), and **Show all cells above**, which brings
+them all back (including cells you hid one by one). A cell's header says when it is
+hidden from the AI or always included.
 
 This applies to the bundled **kernel** backend. On a **solveit** target,
 the server assembles the dialog context itself.
@@ -489,8 +491,12 @@ the prompt open.
 
 #### AI modes — learning / concise / standard
 
-Next to the model picker in the composer is a **mode** dropdown
-(`learning` / `concise` / `standard`) that tunes *how* the AI responds. The
+The model picker lists the models that can answer from this computer: a model whose
+sign-in tool isn't installed, or whose API key isn't set, appears once you set it up
+(**Settings** lists them all).
+
+Next to it in the composer is a **mode** dropdown
+(**Learning · hints**, **Concise · short**, **Standard · full**) that tunes *how* the AI responds. The
 small-steps persona is always on underneath; the mode layers a directive on top:
 
 - **learning** (default) — favours your understanding over a finished answer. It
@@ -696,7 +702,7 @@ dialog, into a library.
    ```
 
    A plain `#| export <module>` with no `lib:` prefix stays dialog-local, as before.
-2. **Register the library.** Open **📦 Libraries** (top bar) → *New library* (a
+2. **Register the library.** Open **⋯ → Libraries** (top bar) → *New library* (a
    name; package name and target dir are optional). Each card shows a live
    **"N cells · M modules"** count of what's tagged to it, and its on-disk path.
 3. **Build.** Click **Build** on the card — or, from the CLI, across all dialogs:
