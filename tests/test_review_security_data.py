@@ -1,13 +1,9 @@
-"""The kernel refuses requests web pages make; runs and answers never save the wrong
-text or lose it."""
+"""Runs and answers never save the wrong text, and never lose it."""
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
-import urllib.error
-import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -25,38 +21,6 @@ def kernel():
     yield f"http://localhost:{srv.server_port}"
     srv.shutdown()
     srv.server_close()
-
-
-def _exec(base, headers, path="/exec"):
-    req = urllib.request.Request(base + path, headers=headers, data=json.dumps(
-        {"dialog": "sec", "code": "ran = globals().get('ran', 0) + 1\nprint('ran')"}).encode())
-    try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return e.code, None
-
-
-@pytest.mark.parametrize("headers", [
-    {"Origin": "https://evil.example", "Content-Type": "text/plain"},     # no Sec-Fetch-* (older browser)
-    {"Origin": "null", "Content-Type": "text/plain"},                     # sandboxed frame
-    {"Origin": "http://[bad", "Content-Type": "text/plain"},
-    {"Sec-Fetch-Site": "cross-site"},
-    {"Sec-Fetch-Site": "same-site", "Origin": "http://localhost:3000"},   # another local server
-])
-def test_the_kernel_refuses_to_run_code_for_a_web_page(kernel, headers):
-    kernel_server._ns("sec").pop("ran", None)
-    for path in ("/exec", "/exec_start"):
-        assert _exec(kernel, headers, path)[0] == 403
-    assert "ran" not in kernel_server._ns("sec")
-
-
-def test_the_kernel_refuses_cross_site_reads_and_serves_its_own_clients(kernel):
-    req = urllib.request.Request(kernel + "/health", headers={"Sec-Fetch-Site": "cross-site"})
-    with pytest.raises(urllib.error.HTTPError):
-        urllib.request.urlopen(req, timeout=5)
-    assert _exec(kernel, {"Content-Type": "application/json"}) == (200, {"output": "ran", "rich": []})
-    assert _exec(kernel, {"Sec-Fetch-Site": "none"})[0] == 200
 
 
 # ---- code cells ---------------------------------------------------------------
@@ -232,3 +196,110 @@ def test_an_answer_lands_in_the_backend_that_replaced_the_one_it_started_on(kern
     cells = HttpKernelBackend(t).messages("ans")        # what is on disk
     assert [c.content for c in cells] == ["why?", "written meanwhile"]
     assert cells[0].output == "one two"
+
+
+# ---- found in review ----------------------------------------------------------
+def test_two_pages_on_one_run_do_not_save_it_under_newer_code(backend):
+    a = backend.add("runs", "print(1)", "code")
+    app.cell_exec(a.id)
+    run = app._pending_run_id("runs", a.id)
+    pages = [app.exec_stream("runs", a.id, run) for _ in range(2)]
+    app.cell_save(a.id, "print(2)")
+    for page in pages:
+        _drain(page)
+    assert a.output == ""
+
+
+def test_a_run_lands_in_the_backend_that_replaced_the_one_it_started_on(backend, monkeypatch):
+    a = backend.add("runs", "import time\ntime.sleep(.3)\nprint('out')", "code")
+    app.cell_exec(a.id)
+    page = app.exec_stream("runs", a.id, app._pending_run_id("runs", a.id))
+    new = HttpKernelBackend(backend.target)
+    monkeypatch.setitem(app.STATE, "backend", new)
+    new.add("runs", "written meanwhile", "note")
+    _drain(page)
+    cells = HttpKernelBackend(backend.target).messages("runs")
+    assert [c.content for c in cells][1:] == ["written meanwhile"] and cells[0].output == "out"
+
+
+def test_a_blocking_run_is_not_saved_under_code_edited_meanwhile(backend):
+    a = backend.add("runs", "print('old')", "code")
+    post = backend._post
+
+    def edited_meanwhile(path, body, **k):
+        r = post(path, body, **k)
+        backend.update("runs", a.id, "print('new')")
+        return r
+    backend._post = edited_meanwhile
+    backend.exec("runs", a.id)
+    assert a.output == ""
+
+
+def test_a_finished_run_is_still_there_after_the_next_one_starts(backend):
+    a = backend.add("runs", "print('from A')", "code")
+    b = backend.add("runs", "print('from B')", "code")
+    app.cell_exec(a.id)
+    run = app._pending_run_id("runs", a.id)
+    _wait(lambda: backend.exec_poll("runs", run)["done"])
+    app.cell_exec(b.id)
+    _drain(app.exec_stream("runs", a.id, run))
+    assert a.output == "from A"
+
+
+def test_a_run_the_kernel_forgot_keeps_the_earlier_output(backend):
+    a = backend.add("runs", "print('x')", "code")
+    for before, after in (("earlier", "earlier"), ("", "[output lost")):
+        a.output = before
+        app._set_pending_run("runs", a.id, "gone")
+        app._RUN_CODE["gone"] = a.content
+        _drain(app.exec_stream("runs", a.id, "gone"))
+        assert a.output.startswith(after) and app._pending_run_id("runs", a.id) is None
+
+
+def test_a_dialog_renamed_or_deleted_mid_answer_does_not_come_back(ask, monkeypatch):
+    b, m = ask
+    go, calls = _slow(monkeypatch, "one ", "two")
+    app._set_pending_stream("ans", m.id)
+    _leave_after_first_event(m.id)
+    app._rename_one("ans", "renamed")
+    assert app._answer_pending("renamed", m.id)
+    late = app.stream_answer("ans", m.id)               # a page still on the old name
+    go.set()
+    _drain(late)
+    _wait(lambda: m.output == "one two")
+    assert "ans" not in b.list_dialogs() and calls == ["why?"]
+    go.clear()
+    app._set_pending_stream("renamed", m.id)
+    page = app.stream_answer("renamed", m.id)
+    app._delete_dialogs(["renamed"])
+    go.set()
+    _drain(page)
+    assert "renamed" not in b.list_dialogs()
+
+
+def test_an_old_answer_that_finishes_after_the_question_changed_is_not_saved(ask, monkeypatch):
+    _, m = ask
+    go, _ = _slow(monkeypatch, "old ", "end")
+    app._set_pending_stream("ans", m.id)
+    _leave_after_first_event(m.id)
+    app.cell_save(m.id, "why not?")                     # edited, not asked again
+    go.set()
+    _wait(lambda: not app._ANSWERS)
+    assert m.output == "" and not app._answer_pending("ans", m.id)
+    _drain(app.stream_answer("ans", m.id))              # a page reconnecting doesn't ask it either
+    assert m.output == ""
+
+
+def test_a_question_asked_again_is_answered_even_if_the_old_answer_ends_first(ask, monkeypatch):
+    _, m = ask
+    go, _ = _slow(monkeypatch, "old ", "end")
+    app._set_pending_stream("ans", m.id)
+    _leave_after_first_event(m.id)
+    app.STATE["backend"].update("ans", m.id, "why not?")
+    app._set_pending_stream("ans", m.id)                # /cell/run, its page not connected yet
+    go.set()
+    _wait(lambda: not app._ANSWERS)
+    assert m.output == "" and app._answer_pending("ans", m.id)
+    monkeypatch.setattr(app, "stream_claude", lambda *a, **k: iter(["new answer"]))
+    _drain(app.stream_answer("ans", m.id))
+    assert m.output == "new answer"

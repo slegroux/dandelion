@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import ctypes
 import hmac
 import io
@@ -336,6 +337,9 @@ def run_code(dialog: str, code: str) -> tuple[str, list]:
 # thread that streams stdout/stderr into a per-run buffer, /exec_poll snapshots it
 # ~live, and /exec_stop raises KeyboardInterrupt in the worker.
 RUNS: dict[str, "RunState"] = {}
+# Finished runs replaced by a newer one in their dialog, kept a little so a page that
+# polls late still gets its own cell's output.
+_FINISHED: "collections.deque[RunState]" = collections.deque(maxlen=8)
 _RUNS_GUARD = threading.Lock()
 
 
@@ -403,6 +407,8 @@ def exec_start(dialog: str, code: str) -> str | None:
         existing = RUNS.get(dialog)
         if existing is not None and not existing.done:
             return None                       # busy
+        if existing is not None:              # its result may not have been fetched yet
+            _FINISHED.append(existing)
         run = RunState(dialog, code)
         RUNS[dialog] = run
     t = threading.Thread(target=_run_worker, args=(run,), daemon=True)
@@ -411,11 +417,19 @@ def exec_start(dialog: str, code: str) -> str | None:
     return run.run_id
 
 
+def _find_run(dialog: str, run_id: str) -> "RunState | None":
+    """The run with this id, wherever it is now: replaced by a newer run, or started
+    before its dialog was renamed."""
+    with _RUNS_GUARD:
+        runs = [RUNS.get(dialog), *RUNS.values(), *_FINISHED]
+    return next((r for r in runs if r is not None and r.run_id == run_id), None)
+
+
 def exec_poll(dialog: str, run_id: str) -> dict:
     """Non-blocking snapshot of a run's buffer: {output, done, rich, error,
     interrupted}. rich is only populated once done. Unknown run → done+error."""
-    run = RUNS.get(dialog)
-    if run is None or run.run_id != run_id:
+    run = _find_run(dialog, run_id)
+    if run is None:
         return {"output": "", "done": True, "rich": [],
                 "error": "unknown run", "interrupted": False}
     return run.snapshot()
@@ -442,8 +456,8 @@ def _async_raise(thread_id: int, exctype) -> bool:
 def exec_stop(dialog: str, run_id: str) -> dict:
     """Interrupt an active run by raising KeyboardInterrupt in its worker thread.
     Returns {ok, done}. A no-op (ok=True) if the run is unknown or already done."""
-    run = RUNS.get(dialog)
-    if run is None or run.run_id != run_id:
+    run = _find_run(dialog, run_id)
+    if run is None:
         return {"ok": False, "error": "unknown run"}
     if run.done:
         return {"ok": True, "done": True}

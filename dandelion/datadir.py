@@ -816,12 +816,49 @@ def private_root() -> Path:
     if _is_default(root):
         return root
     import hashlib
-    return local_dir() / PRIVATE_DIR / hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:12]
+    base, here = local_dir() / PRIVATE_DIR, str(root.resolve())
+    own = base / hashlib.sha1(here.encode()).hexdigest()[:12]
+    if not own.is_dir():
+        for p, was in _private_roots():          # the same folder, its path spelt otherwise
+            with contextlib.suppress(OSError):
+                if was != here and os.path.samefile(was, root):
+                    return p
+    return own
+
+
+def _private_roots() -> list[tuple[Path, str]]:
+    """(folder of local-only dialogs, the data folder they belong to), for each known."""
+    out = []
+    for f in sorted((local_dir() / PRIVATE_DIR).glob("*.path")):
+        try:
+            if f.with_suffix("").is_dir():
+                out.append((f.with_suffix(""), f.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def note_private_root() -> None:
+    """Record which data folder private_root() belongs to, next to it (never inside a
+    data folder), so its dialogs can still be found after that folder is moved."""
+    p = private_root()
+    if p != data_root() and not p.with_suffix(".path").exists():
+        p.with_suffix(".path").write_text(f"{data_root().resolve()}\n")
+
+
+def moved_private_root() -> tuple[str, Path] | None:
+    """(data folder that is gone, its local-only dialogs), when this data folder has none
+    of its own: it may be that folder, moved."""
+    if private_root() == data_root() or private_root().is_dir():
+        return None
+    return next(((was, p) for p, was in _private_roots() if not Path(was).exists()), None)
 
 
 def _is_private_name(name: str) -> bool:
-    """dialogs-<key>.local.d, .local.json (with their backups) or .private."""
-    return bool(re.fullmatch(r"dialogs-.+\.(local\.(d|json)(\..+)?|private)", name))
+    """dialogs-<key>.local.d, .local.json (with their backups), .private, or the sidebar
+    arrangement that names those dialogs (groups.py)."""
+    return bool(re.fullmatch(r"dialogs-.+\.(local\.(d|json)(\..+)?|private)|groups\.local\.json",
+                             name))
 
 
 def _local_machine_id() -> str:

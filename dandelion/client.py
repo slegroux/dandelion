@@ -9,6 +9,7 @@ Why a wrapper:
 from __future__ import annotations
 
 import contextlib
+import glob
 import hashlib
 import itertools
 import json
@@ -203,6 +204,9 @@ def _recover_store(p: Path, parse=_parse_store, leave_out=False) -> dict | None:
 
 # The names last read from or written to each .private file.
 _PRIVATE_SEEN: dict[str, set[str]] = {}
+# Names that could not be written to their .private file yet (read-only, disk full).
+# They count as the list until a save manages to write them.
+_PRIVATE_UNWRITTEN: dict[str, set[str]] = {}
 
 
 def _read_private_dialogs(key: str) -> set[str]:
@@ -210,6 +214,8 @@ def _read_private_dialogs(key: str) -> set[str]:
     never means "none": that would put private dialogs in the shared store at the
     next save. The names last seen, and the dialogs in the local-only store, stand in."""
     p = _private_dialogs_path(key)
+    if str(p) in _PRIVATE_UNWRITTEN:
+        return set(_PRIVATE_UNWRITTEN[str(p)])
     try:
         names = {
             line.strip() for line in p.read_text().splitlines()
@@ -249,15 +255,21 @@ def _write_private_dialogs(key: str, names: set[str]) -> None:
         _datadir.check_writable()      # the root: read-only there means read-only here
         _datadir.make_dirs(p.parent)
         if not names and not p.exists() and not _local_names(key):
+            _PRIVATE_UNWRITTEN.pop(str(p), None)
             return                     # nothing local-only, and nothing said so before
         body = _PRIVATE_HEADER + "".join(f"{n}\n" for n in sorted(names))
         with _SAVE_LOCK:
+            _datadir.note_private_root()
             tmp = _tmp_path(p)
             tmp.write_text(body)
             tmp.replace(p)             # atomic
             _PRIVATE_SEEN[str(p)] = set(names)
-    except OSError:
-        pass                           # never let a disk hiccup break the toggle
+            _PRIVATE_UNWRITTEN.pop(str(p), None)
+    except OSError as e:               # never let a disk hiccup break the toggle
+        _PRIVATE_UNWRITTEN[str(p)] = set(names)
+        if not isinstance(e, _datadir.StoreRefused):
+            _note(f"Could not save the list of local-only dialogs ({e}); trying again at "
+                  "the next save.")
 
 
 # On a synced folder a reader can see the store missing for a moment while another
@@ -579,6 +591,12 @@ def _prune_dir(key: str, local: bool, part: dict[str, list], elsewhere: set[str]
         f.with_suffix(".json.bak").unlink(missing_ok=True)   # the .bak first: no orphan if cut short
         f.unlink(missing_ok=True)
         del dig[name]
+        if name in elsewhere and not local:
+            try:
+                _hide_old_copies(key, name)
+            except OSError as e:
+                _note(f"“{name}” is local-only now, but an older copy of the dialogs in "
+                      f"{_data_dir()} still has it and could not be moved out ({e}).")
     _prune_orphan_snapshots(d, part)
     if local and not part:                       # leave no trace of an empty local folder
         for f in (d / _INDEX, d / f"{_INDEX}.bak"):
@@ -586,6 +604,34 @@ def _prune_dir(key: str, local: bool, part: dict[str, list], elsewhere: set[str]
         _ORDER_SEEN.pop(str(d), None)
         with contextlib.suppress(OSError):
             d.rmdir()
+
+
+def _hide_old_copies(key: str, name: str) -> None:
+    """`name` just became local-only: older copies of the store in the data folder still
+    hold it. Drop the ones of the order of the dialogs, and move the ones with other
+    dialogs' text (a single-file store set aside or its snapshots) to private_root()."""
+    new, root = _datadir.private_root(), _data_dir()
+    if new == root:
+        return
+    index = _dir_path(key) / _INDEX
+    for f in [index.with_suffix(".json.bak"), *_snapshots(index)]:
+        if name in ((_parse_store(f) or {}).get("order") or []):
+            f.unlink(missing_ok=True)
+    stem = _store_path(key).stem
+    old = [*root.glob(f"{glob.escape(stem)}.json.*"), *root.glob(f"{glob.escape(stem)}.d.pre-join*"),
+           *_snapshots(_store_path(key))]
+    for f in old:
+        has = _dialog_file(f, name).exists() if f.is_dir() else name in (_parse_store(f) or {})
+        if has:
+            _move_out(f, _free_name(new / f.relative_to(root).parent
+                                    / f"{stem}.local{f.name[len(stem):]}"))
+
+
+def _free_name(p: Path) -> Path:
+    n, out = 1, p
+    while out.exists():
+        n, out = n + 1, p.with_name(f"{p.name}-{n}")
+    return out
 
 
 def _prune_orphan_snapshots(d: Path, live: dict) -> None:
@@ -712,18 +758,20 @@ def _move_out(src: Path, dst: Path) -> None:
     shutil.rmtree(src) if is_dir else src.unlink()
 
 
-def _adopt_private(key: str) -> None:
+def _adopt_private() -> None:
     """Older versions kept local-only dialogs in the data folder whatever it was, so
-    one on a cloud drive synced them. Move them, and the list of their names, to
-    private_root(). Nothing is overwritten."""
+    one on a cloud drive synced them. Move them, their snapshots and the lists of their
+    names, for every target, to private_root(). Nothing is overwritten."""
     import shutil
     new = _datadir.private_root()
     if new == _data_dir():
         return
-    stem = _store_path(key).stem
+    snaps = _data_dir() / "backups"
     try:
-        old = [f for f in _data_dir().iterdir() if _datadir._is_private_name(f.name)
-               and f.name.startswith((f"{stem}.local.", f"{stem}.private"))]
+        old = [f for f in _data_dir().iterdir() if f.name.startswith("dialogs-")
+               and _datadir._is_private_name(f.name)]
+        old += [f for f in (snaps.iterdir() if snaps.is_dir() else ())
+                if re.match(r"dialogs-.+\.local(-|\.d__)", f.name)]
     except OSError:
         return
     if not old:
@@ -738,7 +786,8 @@ def _adopt_private(key: str) -> None:
     # the list of names goes last: until it moves, the dialogs already moved are still
     # known to be local-only from where they are (_read_private_dialogs)
     for f in sorted(old, key=lambda f: f.name.endswith(".private")):
-        dst = new / f.name
+        dst = new / f.relative_to(_data_dir())
+        key = f.name.removeprefix("dialogs-").removesuffix(".private")
         try:
             if f.name.endswith(".private") and dst.exists():
                 names = {x.strip() for x in f.read_text().splitlines()
@@ -754,6 +803,7 @@ def _adopt_private(key: str) -> None:
             else:
                 _move_out(f, dst)
             moved.append(f.name)
+            _datadir.note_private_root()
         except OSError as e:
             raise StoreUnreadable(f"could not move the local-only dialogs in {f} to {new}: {e}") from e
     if any(not n.endswith(".private") for n in moved):
@@ -764,8 +814,13 @@ def _adopt_private(key: str) -> None:
 def _load_dialogs(key: str) -> dict[str, list[Msg]]:
     with _SAVE_LOCK:                   # a recovery moving the store aside is not "missing"
         _wait_for_store(_store_path(key))
-        _adopt_private(key)
-        _PRIVATE_SEEN.pop(str(_private_dialogs_path(key)), None)   # what the disk says now
+        for known in (_PRIVATE_SEEN, _PRIVATE_UNWRITTEN):          # what the disk says now
+            known.pop(str(_private_dialogs_path(key)), None)
+        _adopt_private()
+        if lost := _datadir.moved_private_root():
+            _note(f"The data folder {lost[0]} is gone, and its local-only dialogs are still in "
+                  f"{lost[1]}. If you moved that folder to {_data_dir()}, quit Dandelion and "
+                  f"rename {lost[1]} to {_datadir.private_root()} to get them back.")
         try:
             split_store(key)           # first load that may write: import the old file
         except _datadir.StoreRefused:
@@ -776,6 +831,17 @@ def _load_dialogs(key: str) -> dict[str, list[Msg]]:
         public, private = _read_layout(key), _read_layout(key, True)
         added = {False: _merge_old_file(key, False, public, private),
                  True: _merge_old_file(key, True, private, public)}
+        listed, twice = _read_private_dialogs(key), {}
+        for name in [n for n in private if n in public and n not in listed]:
+            if private[name] != public[name]:          # e.g. a restored backup: keep both
+                copy = f"{name} (local copy)"
+                while copy in public or copy in private:
+                    copy += " 2"
+                private[copy], twice[copy] = private.pop(name), name
+                _note(f"“{name}” exists both in the data folder and as a local-only dialog; "
+                      f"the local-only one is now “{copy}”.")
+        if not set(private) <= listed:                 # in the local-only store: local-only,
+            _write_private_dialogs(key, listed | set(private))      # whatever the list says
         _STORE_SEEN[key] = _store_stat(key)
         raw = {**public, **private}                    # local/private wins
         if not raw:
@@ -788,8 +854,10 @@ def _load_dialogs(key: str) -> dict[str, list[Msg]]:
             if d.is_dir():             # what a save would write for each, so unchanged ones are skipped
                 seen = [n for n in got if n not in added[local]]   # merged ones are not on disk yet
                 _DIGESTS[str(d)] = {n: _digest(_dialog_body(n, [asdict(m) for m in out[n]]))
-                                    for n in seen}
-                _ORDER_SEEN[str(d)] = seen
+                                    for n in seen if n not in twice}
+                if local:                  # on disk under the old name until the next save
+                    _DIGESTS[str(d)].update(dict.fromkeys(twice.values(), ""))
+                _ORDER_SEEN[str(d)] = [twice.get(n, n) for n in seen]
         return out
 
 
@@ -845,6 +913,8 @@ def _save_dialogs(key: str, dialogs: dict[str, list[Msg]]) -> None:
             _datadir.check_writable(p)  # an unmarked folder: the banner says so
             _datadir.make_dirs(p.parent)
             private_names = _read_private_dialogs(key)
+            if str(_private_dialogs_path(key)) in _PRIVATE_UNWRITTEN:
+                _write_private_dialogs(key, private_names)
             public = {}
             private = {}
             # list() copies are atomic in CPython, so another thread adding a
@@ -1083,6 +1153,12 @@ class KernelBusy(RuntimeError):
     """The dialog already has a cell running; the new run was not started."""
 
 
+# {store key: the backend built last for it}. Saving Settings or picking a target
+# rebuilds the backend from disk; whatever still runs on the old one must save through
+# the new one, or it would put its outdated dialogs back on disk.
+_LATEST: dict[str, "_InMemoryBackend"] = {}
+
+
 class _InMemoryBackend:
     """Shared dialog/message bookkeeping for backends that keep state in-process.
 
@@ -1100,6 +1176,8 @@ class _InMemoryBackend:
         # Deleted cells, newest last: (dialog, prev_cell_id_or_None, msg) — the
         # anchor is the id of the cell above, so undo() ('z') re-inserts correctly.
         self._undo: list[tuple[str, str | None, Msg]] = []
+        if store_key:
+            _LATEST[store_key] = self
 
     def _save(self) -> None:
         if getattr(self, "_store_key", None):
@@ -1154,6 +1232,22 @@ class _InMemoryBackend:
             if m.id == msg_id:
                 return m
         return None
+
+    def store_result(self, dialog: str, msg_id: str, source: str, output: str,
+                     rich: list | None = None, model: str | None = None) -> Msg | None:
+        """Save what running a cell gave, wherever the cell is by now: in the backend
+        that replaced this one, in its dialog's new name. Returns None, and saves
+        nothing, when the cell is gone or its text (or `model`) is no longer what ran."""
+        b = _LATEST.get(getattr(self, "_store_key", None) or "", self)
+        m = next((m for name in [dialog, *list(b._dialogs)]
+                  if (m := b._find(name, msg_id)) is not None), None)
+        if m is None or m.content != source or (model is not None and m.model != model):
+            return None
+        m.output = output
+        if rich is not None:
+            m.rich = rich
+        b._save()
+        return m
 
     def add(self, dialog: str, content: str, msg_type: str, model: str | None = None,
             ai_mode: str | None = None) -> Msg:
@@ -1546,28 +1640,26 @@ class HttpKernelBackend(_InMemoryBackend):
         m = self._find(dialog, msg_id)
         if m is None:
             raise KeyError(msg_id)
+        source = m.content
         if m.msg_type == "code":
             try:
-                r = self._post("/exec", {"dialog": dialog, "code": m.content})
+                r = self._post("/exec", {"dialog": dialog, "code": source})
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 # Kernel unreachable/timed out: degrade to a readable error in the
                 # cell rather than blowing up the caller (mirrors the best-effort
                 # try/except that add_syspath/eval_exprs/complete/rename already use).
-                m.output = f"[kernel error: {e}]"
-                m.rich = []
-                self._save()
-                return m
-            m.output = r.get("output", "")
-            m.rich = r.get("rich", [])      # plots/images/dataframes from the kernel
+                r = {"output": f"[kernel error: {e}]"}
+            # rich: plots/images/dataframes from the kernel
+            return self.store_result(dialog, msg_id, source, r.get("output", ""),
+                                     r.get("rich", [])) or m
         elif m.msg_type == "prompt":
             # Give the AI the notebook so far (cells above this one) as context,
             # the way a real SolveIt dialog does.
             context = build_context(self._dialogs.get(dialog, []), upto_id=msg_id)
-            r = self._post("/prompt", {"dialog": dialog, "content": m.content,
+            r = self._post("/prompt", {"dialog": dialog, "content": source,
                                        "model": m.model or _fallback_model(),
                                        "context": context, "mode": m.ai_mode})
-            m.output = r["output"]
-        self._save()                         # persist the new output/plots
+            return self.store_result(dialog, msg_id, source, r["output"]) or m
         return m
 
     def reset(self, dialog: str) -> bool:

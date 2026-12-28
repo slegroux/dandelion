@@ -445,10 +445,11 @@ def _pending_run_id(dialog: str, mid: str) -> str | None:
 
 
 def _clear_pending_run(dialog: str, mid: str, run_id: str | None = None) -> None:
-    """Forget the cell's pending run (only `run_id`, when given)."""
+    """Forget the cell's pending run, or `run_id` wherever it is listed now."""
     with _STATE_LOCK:
-        if run_id is None or STATE["pending_run"].get((dialog, mid)) == run_id:
-            STATE["pending_run"].pop((dialog, mid), None)
+        runs = STATE["pending_run"]
+        for k in [(dialog, mid)] if run_id is None else [k for k, r in runs.items() if r == run_id]:
+            runs.pop(k, None)
 
 
 # {run_id: the source it was started with}: a cell edited while it runs must not
@@ -527,10 +528,24 @@ def _apply_selected_model(backend, dialog, m) -> None:
         backend.set_model(dialog, m.id, STATE["model"])
 
 
+def _dialog_names() -> tuple[set[str], set[str]]:
+    """(local-only names of every target, the open target's other names)."""
+    from . import client as _client
+    private = set().union(*(_client._read_private_dialogs(k) for k in _client.store_keys()))
+    return private, set(STATE["backend"].list_dialogs()) - private
+
+
+groupslib.dialog_names = _dialog_names
+
+
 def use_target(name: str):
     t = get_target(name)
     backend, warning = connect(t)
     STATE.update(target_name=name, backend=backend, warning=warning)
+    try:
+        groupslib.refresh()
+    except OSError as e:
+        _dbg(f"sidebar arrangement not refreshed: {e}")
     if cur("dialog") not in (backend.list_dialogs() or [cur("dialog")]):
         set_cur("dialog", backend.list_dialogs()[0] if backend.list_dialogs() else "demo/welcome")
 
@@ -3150,6 +3165,12 @@ def _rename_one(old: str, new: str) -> None:
         for ov in SESSIONS.values():
             if ov.get("dialog") == old:
                 ov["dialog"] = new
+        # and so do the answers and runs still going in it
+        if (STATE.get("pending_stream") or ("",))[0] == old:
+            STATE["pending_stream"] = (new, STATE["pending_stream"][1])
+        for going in (_ANSWERS, STATE["pending_run"]):
+            for d, mid in [k for k in going if k[0] == old]:
+                going[(new, mid)] = going.pop((d, mid))
     if cur("dialog") == old:
         _set_dialog(new)
 
@@ -3359,6 +3380,7 @@ def dialog_private(dialog: str):
     backend = STATE["backend"]
     if hasattr(backend, "set_private"):
         backend.set_private(dialog)
+        groupslib.refresh()
     return Page()
 
 
@@ -3429,8 +3451,16 @@ def send(content: str, msg_type: str = "prompt", model: str = None,
     return Stream() if (htmx and htmx.request) else Page()
 
 
+def _cells(backend, dialog: str) -> list:
+    """The dialog's cells, without creating a dialog that was renamed or deleted
+    meanwhile (messages() would, and a local-only name would come back as a new one)."""
+    if isinstance(backend, _InMemoryBackend):
+        return backend._dialogs.get(dialog, [])
+    return backend.messages(dialog)
+
+
 def _msg_by_id(backend, dialog: str, mid: str):
-    for m in backend.messages(dialog):
+    for m in _cells(backend, dialog):
         if m.id == mid:
             return m
     return None
@@ -3455,7 +3485,7 @@ def _resolve_injections(backend, dialog: str, content: str) -> str:
 def _cell_number(backend, dialog: str, mid: str):
     """The cell's 1-based number (its position in the dialog) — so a single-row
     htmx swap shows the same badge as a full render."""
-    for i, m in enumerate(backend.messages(dialog), 1):
+    for i, m in enumerate(_cells(backend, dialog), 1):
         if m.id == mid:
             return i
     return None
@@ -3486,7 +3516,7 @@ def _answer_deltas(backend, dialog: str, m):
     """Start the selected local CLI on prompt `m`: (our own lead-in note, the text
     deltas). The notebook context is built, and $`expr` injections are resolved
     against the live kernel, fresh here; the cell's stored source keeps the raw $`…`."""
-    msgs = backend.messages(dialog)
+    msgs = _cells(backend, dialog)
     context = build_context(msgs, upto_id=m.id)
     content = _resolve_injections(backend, dialog, m.content)
     try:
@@ -3503,21 +3533,6 @@ def _answer_deltas(backend, dialog: str, m):
     # only the Claude route carries images
     return "", stream_claude(dialog, content, context, model=m.model, mode=m.ai_mode,
                              images=images, image_notes=notes)
-
-
-def _store_answer(backend, dialog: str, m, text: str) -> None:
-    """Save a finished answer on its cell. If the backend was rebuilt meanwhile
-    (Settings saved, target re-selected) the cell now lives in the new one: writing
-    through the old one would put its outdated dialogs back on disk."""
-    now = STATE["backend"]
-    key = getattr(backend, "_store_key", None)
-    if now is not backend and key and getattr(now, "_store_key", None) == key:
-        backend, m = now, now._find(dialog, m.id)
-        if m is None:                                    # deleted meanwhile
-            return
-    m.output = text
-    if hasattr(backend, "_save"):
-        backend._save()
 
 
 def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
@@ -3543,18 +3558,19 @@ def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
         job.edited = _consume_cells_dirty()              # atomic read+clear vs the MCP thread
         if acc == lead and job.edited:                   # tool-only turn: say something
             acc += "_Updated the notebook cells as requested._"
-        text = (m.output or acc) if acc == lead else acc   # note alone doesn't replace an answer
-        if not job.cancelled:
-            _store_answer(backend, dialog, m, text)
-            job.push(text)
+        if acc == lead and m.output:                     # nothing new: keep the earlier answer
+            job.push(m.output)
+        elif not job.cancelled:
+            question, model = job.source
+            if backend.store_result(dialog, m.id, question, acc, model=model) is None:
+                job.edited = True                        # the cell changed or went: show it as it is
+            job.push(acc)
     finally:
         if hasattr(deltas, "close"):
             deltas.close()                               # reaps the CLI if we stopped early
         with _STATE_LOCK:
-            if _ANSWERS.get((dialog, m.id)) is job:
-                del _ANSWERS[(dialog, m.id)]
-                if STATE.get("pending_stream") == (dialog, m.id):
-                    STATE["pending_stream"] = None
+            for k in [k for k, v in _ANSWERS.items() if v is job]:
+                del _ANSWERS[k]
         with job.cond:
             job.done = True
             job.cond.notify_all()
@@ -3566,12 +3582,14 @@ def _join_answer(backend, dialog: str, m) -> _Answer | None:
     nothing to generate: it finished before this connection arrived."""
     with _STATE_LOCK:
         key, source = (dialog, m.id), (m.content, m.model)
-        job, asked = _ANSWERS.get(key), STATE.get("pending_stream") == (dialog, m.id)
+        job, asked = _ANSWERS.get(key), STATE.get("pending_stream") == key
+        if asked:                                        # taken: from here on _ANSWERS says so
+            STATE["pending_stream"] = None
         if job is not None and (job.source == source or not asked):
             return job
         if job is not None:
             job.cancelled = True                         # asked again with other words or model
-        elif not asked and m.output:
+        elif not asked:
             return None
         job = _ANSWERS[key] = _Answer(source)
     threading.Thread(target=_generate_answer, args=(job, backend, dialog, m), daemon=True).start()
@@ -3613,7 +3631,7 @@ def stream_answer(dialog: str, id: str):
         yield sse_message(str(render_md(final)), event="msg")     # final state
         # Refresh the foot-of-stream meter with this turn's accrued cost/usage
         # without a full reload (the client swaps just #ctxMeter's text).
-        yield sse_message(_ctx_meter_text(backend.messages(dialog), dialog), event="cost")
+        yield sse_message(_ctx_meter_text(_cells(backend, dialog), dialog), event="cost")
         # 'reload' tells the client to refresh #stream so the AI's cell edits show.
         yield sse_message(Div("reload" if job is not None and job.edited else ""), event="done")
 
@@ -3649,12 +3667,12 @@ def exec_stream(dialog: str, id: str, run_id: str):
                 last_beat = time.monotonic()
             if snap.get("done"):
                 with _STATE_LOCK:
-                    code = _RUN_CODE.pop(run_id, m.content)
-                if m.content == code:                    # else edited while it ran: stale
-                    m.output = out
-                    m.rich = snap.get("rich", []) or []
-                    if hasattr(backend, "_save"):
-                        backend._save()                  # flush to disk
+                    code = _RUN_CODE.pop(run_id, None)   # one listener saves it, once
+                lost = snap.get("error") == "unknown run"        # the kernel restarted
+                if lost:
+                    out = "[output lost: the kernel no longer has this run]"
+                if code is not None and not (lost and m.output):
+                    backend.store_result(dialog, id, code, out, snap.get("rich") or [])
                 _clear_pending_run(dialog, id, run_id)
                 # 'reload' → the client refreshes #stream so the finished cell
                 # (rich plots, restored Run button) renders in its resting state.

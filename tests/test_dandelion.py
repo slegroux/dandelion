@@ -1570,6 +1570,7 @@ def test_stream_path_resolves_injection_before_reaching_ai(monkeypatch):
         return iter(())                                    # no tokens
     monkeypatch.setattr(app, "stream_claude", fake_stream)
     monkeypatch.setitem(app.STATE, "backend", b)
+    app._set_pending_stream("inj/stream", m.id)
 
     resp = app.stream_answer("inj/stream", m.id)
     async def drain():
