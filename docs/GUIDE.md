@@ -603,7 +603,10 @@ its dialogs on that server.)
 
 Everything you create stays **local to the machine and out of git**: notebooks,
 papers, the recall schedule, libraries and the blog project all live under that
-one directory. To move to a new install, or keep a copy somewhere safe:
+one directory. To keep a copy somewhere safe, open **Settings → Backups**, choose a
+folder (one on a cloud drive keeps a copy off this computer) and press **Back up now**.
+The page shows when the last backup was made and where it is. It includes dialogs marked
+"keep local only", but not API keys. The same from a terminal, and how to restore on a new install:
 
 ```bash
 just backup ~/pCloud/            # one timestamped .tar.gz (API keys left out)
