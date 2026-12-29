@@ -485,6 +485,13 @@ def settings_and_libraries(pg, w):
     assert "Claude API · Opus 5.6" in labels and "Claude API · Fable 5.2" in labels, labels
     pg.get_by_role("button", name=re.compile("^Save")).first.click()
     expect(pg.locator(".saved").first).to_be_visible()
+    backups = pg.locator("#backups")
+    backups.get_by_label("Backup folder").fill(str(w.tmp / "my backups"))
+    backups.get_by_role("button", name="Back up now").click()
+    expect(backups.locator(".saved")).to_contain_text("Backed up")
+    expect(backups).to_contain_text("Last backup today")
+    assert list((w.tmp / "my backups").glob("dandelion-backup-*.tar.gz"))
+    expect(backups.locator(".saved")).to_be_in_viewport()      # the answer is where you pressed
     pg.goto(f"{w.base}/libraries")
     pg.locator("form[action='/library/add'] input[name=name]").fill("walk")
     pg.locator("form[action='/library/add'] input[name=path]").fill(str(w.tmp / "lib"))

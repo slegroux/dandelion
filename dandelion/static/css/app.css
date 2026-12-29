@@ -662,6 +662,9 @@ select.msel:hover{background-color:var(--hover);color:var(--ink)}
   padding:4px 12px;cursor:pointer}
 .example:hover{border-color:var(--accent)}
 
+.backup-form{margin-top:12px}
+.backup-form .keyinput{margin:4px 0 6px}
+.data-change .prov-cmd{display:block;margin:6px 0}
 .data-change>summary{cursor:pointer;color:var(--accent);font-size:13px;margin:8px 0}
 
 /* ==========================================================================

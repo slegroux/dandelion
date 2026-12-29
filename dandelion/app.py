@@ -17,8 +17,10 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import threading
 import time
+from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
@@ -2336,7 +2338,57 @@ def _data_folder_card(msg=None):
         ), cls="data-change", open=bool(msg or pending or refused)))
 
 
-def SettingsPage(saved=False, data_msg=None):
+def _when_text(t: float) -> str:
+    days = (date.today() - date.fromtimestamp(t)).days
+    day = {0: "today", 1: "yesterday"}.get(days) or time.strftime("%b %d, %Y", time.localtime(t))
+    return f"{day} at {time.strftime('%H:%M', time.localtime(t))}"
+
+
+def _backups_card(msg=None, typed=""):
+    """Settings row: the last full backup, a button to make one, and the automatic copies."""
+    last = datadir.last_backup()
+    size = "" if last is None or last["size"] is None else (
+        f"{last['size'] / 1e6:.1f} MB" if last["size"] >= 1e5 else f"{last['size'] / 1e3:.0f} KB")
+    if last is None:
+        state = Div("No full backup recorded on this computer yet.", cls="prov-status warn")
+    elif last["size"] is None:
+        state = Div(Div(f"The last backup, {_when_text(last['at'])}, can't be found now. Was it "
+                        "moved, or is its drive off?", cls="prov-status warn"),
+                    Div(datadir.tilde(last["path"]), cls="muted small"))
+    else:
+        state = Div(Div(f"✓ Last backup {_when_text(last['at'])}", cls="prov-status ok"),
+                    Div(f"{datadir.tilde(last['path'])}  ·  {size}", cls="muted small"))
+    folder, n, newest = datadir.automatic_copies()
+    cloud_hint = "Pick a folder on a cloud drive to have a copy off this computer."
+    archive = shlex.quote(str(last["path"])) if last else "<backup file>"
+    port = os.environ.get("DANDELION_PORT", "8000")
+    stop = "just stop" if port == "8000" else f"just ui_port={port} stop"
+    return Div(
+        Div("Backups", Span(" · a copy of all your work in one file", cls="muted"),
+            cls="settings-h"),
+        (Div(msg[1], cls="saved" if msg[0] else "banner", role="status") if msg else ""),
+        Div(state,
+            Form(Label("Backup folder", fr="backup_folder", cls="small"),
+                 Input(type="text", name="path", id="backup_folder", cls="keyinput",
+                       value=typed or (datadir.tilde(last["path"].parent) if last else "~/Dandelion backups")),
+                 Div(cloud_hint, " Dialogs marked “keep local only” are included; API keys are not.",
+                     cls="muted small"),
+                 Button("Back up now", cls="save-btn", type="submit"),
+                 method="post", action="/settings/backup#backups", cls="backup-form",
+                 onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Backing up…'"),
+            cls="prov-card"),
+        Div(f"Dandelion also keeps earlier versions of each dialog by itself while you work, in "
+            f"{datadir.tilde(folder)}" + (f" ({n} now, the newest from {_when_text(newest)})" if n else "") +
+            ". They are in the data folder, so they don't replace a full backup.", cls="muted small"),
+        Details(Summary("Restore a backup…"),
+                Div("In a terminal, in Dandelion's folder, stop Dandelion, restore the file, then "
+                    "start Dandelion again. Files you already have are kept; add --force to replace "
+                    "them with the ones in the backup.", cls="muted small"),
+                Code(stop, cls="prov-cmd"), Code(f"just restore {archive}", cls="prov-cmd"),
+                cls="data-change"), id="backups")
+
+
+def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
     models = list_models()
     label_of = {m["id"]: m["label"] for m in models}
 
@@ -2439,6 +2491,7 @@ def SettingsPage(saved=False, data_msg=None):
                     Button("Save", cls="save-btn", type="submit"),
                     method="post", action="/settings",
                 ),
+                _backups_card(backup_msg, backup_folder),
                 _data_folder_card(data_msg),
                 cls="settings-wrap",
             ),
@@ -3223,6 +3276,14 @@ def settings_post(ANTHROPIC_API_KEY: str = "", ZHIPU_API_KEY: str = "",
     if not (datadir.store_refusal() or save_failure()):    # it would drop what isn't saved yet
         use_target(STATE["target_name"])     # reconnect so new key takes effect
     return SettingsPage(saved=True)
+
+
+@rt("/settings/backup", methods=["post"])
+def settings_backup(path: str = ""):
+    ok, text = datadir.backup_to_folder(path)
+    if ok and save_failure():
+        ok, text = False, f"{text}, but without your latest edits, which could not be saved yet."
+    return SettingsPage(backup_msg=(ok, text), backup_folder="" if ok else path)
 
 
 @rt("/settings/data-folder", methods=["post"])

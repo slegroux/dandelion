@@ -153,7 +153,7 @@ def test_settings_logged_out_shows_sign_in_command(monkeypatch):
 def test_settings_unknown_state_has_no_login_command(monkeypatch):
     html = _render(monkeypatch, {**MAX, "logged_in": None, "plan": "", "email": ""}, NO_CODEX)
     assert "couldn&#x27;t read claude CLI" in html or "couldn't read claude CLI" in html
-    assert "prov-cmd" not in html
+    assert "claude auth login" not in html
     assert "claude auth status" in html
 
 

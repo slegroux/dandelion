@@ -54,7 +54,8 @@ _SKIP_SUFFIXES = (".bak", ".tmp", ".restore-tmp", ".tar.gz")   # .tar.gz: older 
 MARKER = ".dandelion-store"      # says "this folder is a data store"; not part of the data
 LEASE = ".dandelion-lease"       # which machine has the folder open (see acquire_lease)
 # data-root, machine-id, unsaved-*: this machine's pointer, identity and recovered edits
-_SKIP_NAMES = {".DS_Store", ".serve.pid", MARKER, LEASE, "data-root", "machine-id"}
+_SKIP_NAMES = {".DS_Store", ".serve.pid", MARKER, LEASE, "data-root", "machine-id",
+               "last-backup.json"}
 _SKIP_DIRS = {".git", "__pycache__", ".ipynb_checkpoints", ".quarto"}
 
 
@@ -1390,7 +1391,96 @@ def backup(dest: str | Path | None = None, with_secrets: bool = False) -> tuple[
         os.replace(tmp, dest)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    _note_backup(dest, n)
     return dest, n
+
+
+def _last_backup_file() -> Path:
+    return local_dir() / "last-backup.json"
+
+
+def _note_backup(dest: Path, n: int) -> None:
+    """Remember the newest full backup, for Settings. Best effort: the archive is made."""
+    import json
+    with contextlib.suppress(OSError):
+        f = _last_backup_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f"{f.name}.tmp")
+        tmp.write_text(json.dumps({"path": str(dest.resolve()), "at": time.time(), "files": n}))
+        tmp.replace(f)
+
+
+def last_backup() -> dict | None:
+    """{path, at, files, size} of the last full backup made on this machine, by the
+    button or the command; size is None when the file is not there now."""
+    import json
+    try:
+        rec = json.loads(_last_backup_file().read_text())
+        rec = {"path": Path(rec["path"]), "at": float(rec["at"]), "files": int(rec["files"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        rec["size"] = rec["path"].stat().st_size
+    except OSError:
+        rec["size"] = None
+    return rec
+
+
+def automatic_copies() -> tuple[Path, int, float | None]:
+    """The snapshots taken while you work: (folder, how many, time of the newest)."""
+    d, times = data_root() / "backups", []
+    with contextlib.suppress(OSError):
+        for e in os.scandir(d):
+            if e.name.endswith(".json"):
+                with contextlib.suppress(OSError):
+                    times.append(e.stat().st_mtime)
+    return d, len(times), max(times, default=None)
+
+
+def tilde(p: Path) -> str:
+    """The path as people write it: ~ for the home folder."""
+    for home in (Path.home(), Path.home().resolve()):
+        if p != home and p.is_relative_to(home):
+            return f"~/{p.relative_to(home)}"
+    return str(p)
+
+
+_BACKUP_LOCK = threading.Lock()
+
+
+def backup_to_folder(path: str) -> tuple[bool, str]:
+    """Settings "Back up now": a full backup into folder `path`, which is created if only
+    it is missing. A folder that is gone, or would land on an unmounted drive, is refused,
+    so a backup never ends up somewhere it won't be found. Returns (ok, message)."""
+    p = Path(path.strip()).expanduser() if path.strip() else None
+    if p is None or not p.is_absolute() or "\0" in str(p):
+        return False, "Give a full folder path (it may start with ~)."
+    if refused := store_refusal():
+        return False, f"Not backed up: {refused}"
+    drive = "If it is on a cloud drive, is the drive running?"
+    try:
+        real = p.resolve()
+        if any(real.is_relative_to(d.resolve()) for d in (data_root(), REPO_DATA.parent)):
+            return False, f"{p} is inside Dandelion's own folder. Pick one somewhere else."
+        if p.exists() and not p.is_dir():
+            return False, f"{p} is not a folder."
+        if not p.exists():
+            last = last_backup()
+            if not p.parent.is_dir() or not any(p.parent.iterdir()) \
+                    or (last and last["path"].parent == real):
+                return False, f"Not backed up: {p} is not there. {drive}"
+        if not _members(with_secrets=False):
+            return False, "There is nothing to back up yet."
+        p.mkdir(exist_ok=True)
+        if not _BACKUP_LOCK.acquire(blocking=False):
+            return False, "A backup is already being made."
+        try:
+            dest, n = backup(p)
+        finally:
+            _BACKUP_LOCK.release()
+    except (OSError, tarfile.TarError) as e:
+        return False, f"Not backed up: {getattr(e, 'strerror', None) or e}. {drive}"
+    return True, f"Backed up {n} files to {tilde(dest)}"
 
 
 def _target_for(name: str) -> Path | None:
