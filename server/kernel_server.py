@@ -55,6 +55,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from dandelion.models import API_MODELS, api_model
 from dandelion import claude_cli   # CLI (subscription) Claude + shared notebook preamble
 from dandelion import codex_cli    # installed Codex CLI path (current local auth/config)
 
@@ -826,9 +827,7 @@ def inject_vars(dialog: str, content: str) -> tuple[str, list]:
 
 # Default API model per provider; override with env (e.g. OPENAI_MODEL=gpt-4.1).
 MODEL_NAMES = {
-    "claude": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
-    "claude-api-opus": "claude-opus-5-6",
-    "claude-api-fable": "claude-fable-5-2",
+    **API_MODELS,                              # Claude: dandelion/models.py
     "codex": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
     "glm": os.environ.get("ZHIPU_MODEL", "glm-4"),
 }
@@ -852,20 +851,18 @@ _DIAGRAM_GUIDANCE = claude_cli._DIAGRAM_GUIDANCE  # path attaches these in _buil
 
 
 def _is_claude_cli_model(model: str | None) -> bool:
-    if model in CALLERS:                      # claude-api-*: an API key, not the CLI
-        return False
-    return model in CLI_MODELS or (isinstance(model, str) and model.startswith("claude-"))
+    return claude_cli.is_cli_model(model)     # not claude-api-*: an API key, not the CLI
 
 
 def _is_codex_cli_model(model: str | None) -> bool:
-    return model in CODEX_CLI_MODELS or (isinstance(model, str) and model.startswith("codex-"))
+    return codex_cli.is_cli_model(model)
 
 
 def _call_claude(key: str, content: str, context: str = "", mode: str | None = None,
                  model: str = "claude") -> str:
     import anthropic
     client = anthropic.Anthropic(api_key=key)
-    kw = {"model": MODEL_NAMES[model], "max_tokens": MAX_TOKENS,
+    kw = {"model": MODEL_NAMES.get(model) or api_model(model), "max_tokens": MAX_TOKENS,
           "messages": [{"role": "user", "content": content}]}
     sysmsg = _system(context, mode)
     if sysmsg:
@@ -935,8 +932,10 @@ def run_prompt(dialog: str, content: str, model: str, context: str = "",
         api_key, label = None, model
 
     caller = CALLERS.get(model)
+    if caller is None and api_model(model):   # another model the Anthropic key can use
+        label, caller = "Anthropic", functools.partial(_call_claude, model=model)
     if api_key and caller:
-        sdk = SDK_MODULE.get(model, "")
+        sdk = SDK_MODULE.get(model, "anthropic")
         try:                                  # is the SDK actually installed?
             importlib.import_module(sdk)
         except ImportError:

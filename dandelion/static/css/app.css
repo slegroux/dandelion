@@ -597,6 +597,7 @@ select.tsel{border:none;background-color:transparent;padding:6px 26px 6px 8px;fo
   outline:2px solid var(--accent);outline-offset:1px}
 .row2{margin-top:4px;gap:8px;flex-wrap:wrap}      /* a narrow notebook column wraps, never clips Send */
 .compose-opts{display:flex;align-items:center;gap:6px;margin-left:auto;min-width:0}
+#modelPicker{display:contents}
 .mode{white-space:nowrap}
 .mode{height:28px;border-radius:7px;border-color:transparent;background:transparent;font-weight:500;padding:0 10px}
 .mode:hover{background:var(--hover);color:var(--ink)}

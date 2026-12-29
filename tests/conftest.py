@@ -44,12 +44,17 @@ def pytest_configure(config):
 def _no_real_cli_probes(request, monkeypatch):
     """Settings probes `claude` / `codex`; no test may launch the real binaries.
     Tests of the probes themselves opt out with @pytest.mark.real_auth_probes."""
-    from dandelion import claude_cli, codex_cli
+    from dandelion import claude_cli, codex_cli, models
     app = sys.modules.get("dandelion.app")
     if app is not None:
         app._clear_auth_cache()                  # cached probes must not leak between tests
+    models.wait(5)
+    models.forget()                              # nor may one test's model list
+    monkeypatch.setattr(models, "_api_list", lambda *a, **k: None)    # never the network
     if request.node.get_closest_marker("real_auth_probes"):
         return
+    monkeypatch.setattr(claude_cli, "list_models", lambda *a, **k: None)
+    monkeypatch.setattr(codex_cli, "list_models", lambda *a, **k: None)
     monkeypatch.setattr(claude_cli, "auth_status", lambda *a, **k: {
         "installed": False, "logged_in": False, "plan": "", "email": "",
         "method": "", "provider": ""})

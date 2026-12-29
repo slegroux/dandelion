@@ -36,6 +36,16 @@ _CLI_MODEL_CONFIG = {
     for effort in ("low", "medium", "high", "xhigh", "max")
 }
 CLI_MODELS = set(_CLI_MODEL_CONFIG)
+# Any other model the account has: an alias ("claude-haiku-high") or a version
+# ("claude-opus-5-5-high", or no effort for a model that takes none).
+_CLI_ID = re.compile(r"claude-(?!api-)([a-z]+)((?:-\d+)*)(?:-(low|medium|high|xhigh|max))?")
+
+
+def is_cli_model(mid) -> bool:
+    """Served by the `claude` command. "claude-api-…" (and plain "claude") use an API key."""
+    return isinstance(mid, str) and mid.startswith("claude-") and not mid.startswith("claude-api-")
+
+
 CLI_SESSIONS: dict[str, dict] = {}
 # Running token/cost totals per dialog, folded in from each turn's terminal
 # `result` event (see _accrue). The `claude` CLI reports a usage breakdown — and,
@@ -320,10 +330,51 @@ def auth_status(timeout: float = 8.0) -> dict:
     }
 
 
+def list_models(timeout: float = 15.0) -> list[dict] | None:
+    """The models this sign-in can use, as Claude Code's own picker lists them:
+    [{"value": what --model takes, "name": "Opus 5.6", "efforts": [...], "older": bool}].
+    [] = not installed or signed out; None = couldn't tell. Never raises.
+
+    It is the `initialize` request the Agent SDK opens with (`supportedModels()`), and
+    stdin ends there: no prompt, so no use of the plan."""
+    import subprocess
+    claude = claude_bin()
+    if claude is None:
+        return []
+    ask = {"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}
+    try:
+        out = subprocess.run(
+            [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+             "--verbose", "--strict-mcp-config", "--setting-sources", "project",
+             "--disable-slash-commands", "--no-session-persistence"],
+            input=json.dumps(ask) + "\n", capture_output=True, check=False, encoding="utf-8",
+            errors="replace", timeout=timeout, env=_env(), cwd=_cli_cwd()).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        try:
+            r = json.loads(line)["response"]["response"]
+            who = r.get("account") or {}
+            if who.get("tokenSource") == "none" and who.get("apiProvider") == "firstParty" \
+                    and not who.get("apiKeySource"):
+                return []
+            return [{"value": m["value"], "name": m.get("displayName") or m["value"],
+                     "efforts": list(m.get("supportedEffortLevels") or []),
+                     "older": bool(re.search(r"\d", m["value"]))}
+                    for m in r["models"]          # "default" repeats one of the others
+                    if m["value"] != "default" and re.fullmatch(r"[a-z0-9-]+", m["value"])] or None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
+
+
 def _model_config(model_id: str | None) -> tuple[str | None, str | None]:
     """Map Dandelion model ids to Claude Code --model/--effort flags."""
     if model_id in _CLI_MODEL_CONFIG:
         return _CLI_MODEL_CONFIG[model_id]
+    m = _CLI_ID.fullmatch(model_id or "")
+    if m and (m[2] or m[3]):
+        return (f"claude-{m[1]}{m[2]}" if m[2] else m[1]), m[3]
     env_model = os.environ.get("DANDELION_CLAUDE_CLI_MODEL")
     if env_model:
         return env_model, os.environ.get("DANDELION_CLAUDE_CLI_EFFORT", "high")

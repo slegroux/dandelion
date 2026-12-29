@@ -290,12 +290,20 @@ keys for the direct SDK providers — Anthropic (Claude) and Zhipu (GLM). Keys a
 `~/.config/dandelion/secrets.json` (chmod 600, gitignored); an environment
 variable of the same name always overrides the file.
 
+The picker follows your accounts. Dandelion asks each provider which models your
+sign-in or key can use (it sends no prompt, so this uses none of your plan), lists those
+with their current version, and leaves out the ones you can't use. A new model shows up by
+itself: the list is asked for at start, every few hours, when you open Settings and when you
+save a key. Earlier versions are at the end of the list, at `high`; for another effort, add
+the id to `targets.yaml`, such as `claude-opus-5-5-low`. If a provider can't be asked, the
+names in `targets.yaml` are shown as they are.
+
 The Claude models come in two groups:
 
 | In the picker | Runs on | Version |
 |---|---|---|
-| **Claude · Fable / Sonnet / Opus** | your Claude subscription, through Claude Code | the newest one your `claude` command knows; `claude update` brings newer ones (Fable 5.2, Sonnet 5.6 and Opus 5.6 need 2.1.354 or later) |
-| **Claude API · Sonnet 5.6 / Opus 5.6 / Fable 5.2** | an `ANTHROPIC_API_KEY`, billed per token | the one named; change it in `server/kernel_server.py` (`MODEL_NAMES`) |
+| **Claude · …** | your Claude subscription, through Claude Code | the one named; the entries at the top move to a new version when your plan and your `claude` command have it (`claude update`) |
+| **Claude API · …** | an `ANTHROPIC_API_KEY`, billed per token | the one named |
 
 ### Which models see images
 
@@ -495,9 +503,8 @@ the prompt open.
 
 #### AI modes — learning / concise / standard
 
-The model picker lists the models that can answer from this computer: a model whose
-sign-in tool isn't installed, or whose API key isn't set, appears once you set it up
-(**Settings** lists them all).
+The model picker lists the models your sign-ins and keys can use on this computer. A model
+that needs another sign-in or key appears once you set it up in **Settings**.
 
 Next to it in the composer is a **mode** dropdown
 (**Learning · hints**, **Concise · short**, **Standard · full**) that tunes *how* the AI responds. The

@@ -92,6 +92,11 @@ venvs/machines. Other extras: `paper` (marker-pdf), `web` (trafilatura), `solvei
   This enforces SolveIt's posture — the human is the agent; the AI is a thinking
   partner. Preserve that boundary when touching this path.
 
+The picker shows what the accounts can use: `dandelion/models.py` asks each provider in the
+background and merges the answer with `targets.yaml`. Decide a model's route with
+`claude_cli.is_cli_model` / `codex_cli.is_cli_model`, never by membership in `CLI_MODELS`:
+ids outside `targets.yaml` are normal (`claude-api-*` is always the API key).
+
 Which tools Ask AI may use is declarative: `~/.config/dandelion/tools.json`
 (defaults allow web research, deny Write/Edit/Bash); cell-editing tools are gated by
 `DANDELION_CELL_TOOLS`.
