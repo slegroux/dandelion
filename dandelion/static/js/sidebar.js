@@ -34,7 +34,7 @@
   }
   function deleteDialogs(targets){
     if(!targets.length) return;
-    if(!confirm('Delete ' + targets.length + ' dialog(s) and all their cells? This cannot be undone.')) return;
+    if(!confirm('Delete ' + targets.length + ' dialog(s) and all their cells? You can undo this for 10 minutes.')) return;
     var f = document.createElement('form'); f.method = 'POST'; f.action = '/dialog/delete-bulk';
     var i = document.createElement('input'); i.type = 'hidden'; i.name = 'names';
     i.value = JSON.stringify(targets);

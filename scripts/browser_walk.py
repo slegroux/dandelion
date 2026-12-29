@@ -185,6 +185,7 @@ def code_runs_and_shows_output(pg, w):
     expect(cell(pg, 1).locator(".out")).to_have_text("7")
     send(pg, "1/0", "code")
     expect(cell(pg, 2).locator(".out")).to_contain_text("ZeroDivisionError")
+    expect(cell(pg, 2).locator(".out")).to_contain_text("This cell, line 1")
 
 
 @step
@@ -515,6 +516,39 @@ def duplicate_and_delete_a_dialog(pg, w):
     pg.on("dialog", lambda d: d.accept())
     row.locator(".conv-del").click()
     expect(pg.locator(f".tree-root .conv-row[data-dialog='{name} copy']")).to_have_count(0)
+    notice = pg.locator("#undo-notice")
+    expect(notice).to_contain_text(f"{name} copy")
+    pg.goto(f"{w.base}/open?dialog={name}")                  # still offered on the next page
+    notice.get_by_role("button", name="Undo", exact=True).click()
+    expect(pg.locator("#stream")).to_have_attribute("data-dialog", f"{name} copy")
+    expect(cell(pg, 0)).to_contain_text("keep")
+    expect(notice).to_have_count(0)
+
+
+@step
+def a_page_opened_to_read_stays_beside_its_dialog(pg, w):
+    a = new_dialog(pg, w)
+    other = pg.context.new_page()
+    b = new_dialog(other, w)
+    pg.locator("summary[title^='Open a source']").click()
+    pg.locator(".src-form input[name=path]").fill("~/gone.pdf")     # opens the reader, offline
+    pg.get_by_role("button", name="Open file").click()
+    expect(pg.locator("#paperPanel .paper-name")).to_have_text("gone.pdf")
+    assert dialog_of(pg) == a
+    other.reload()
+    assert dialog_of(other) == b
+    expect(other.locator("#paperPanel .paper-name")).to_have_count(0)
+    other.locator("summary[title^='Open a source']").click()
+    other.locator(".src-form input[name=path]").fill("~/other.pdf")
+    other.get_by_role("button", name="Open file").click()
+    expect(other.locator("#paperPanel .paper-name")).to_have_text("other.pdf")
+    pg.reload()
+    expect(pg.locator("#paperPanel .paper-name")).to_have_text("gone.pdf")
+    pg.locator("#paperPanel a[title='Close paper']").click()
+    expect(pg.locator("#paperPanel .paper-name")).to_have_count(0)
+    other.reload()
+    expect(other.locator("#paperPanel .paper-name")).to_have_text("other.pdf")
+    other.close()
 
 
 @step

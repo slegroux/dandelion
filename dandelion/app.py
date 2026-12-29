@@ -12,6 +12,7 @@ import contextvars
 import hmac
 import html
 import ipaddress
+import itertools
 import json
 import logging
 import os
@@ -310,12 +311,16 @@ STATE = {
     "msg_type": "prompt",
     "pending_stream": None,   # (dialog, msg_id) whose answer is being streamed live
     "pending_run": {},        # {(dialog, msg_id): run_id} code cells whose exec is streaming
-    "paper": None,            # {name, status, md, engine} for the reading panel
     "editing": None,          # cell id to render in edit mode once (just-inserted cell)
     "focus_start": None,      # cell id whose editor should focus at the beginning once
     "scroll_to": None,        # cell id to scroll into view once (e.g. after a composer send)
     "cells_dirty": False,     # set when the AI's MCP tools edit cells mid-stream → reload
 }
+
+# The paper or web page open beside each dialog: {(target, dialog): {name, status, md,
+# engine, source, dialog, step}}. One imported into a dialog of its own is open beside both
+# (the same dict, so they share its place); ✕ closes it beside one of them.
+PAPERS: dict[tuple, dict] = {}
 
 # STATE is process-global (single-user prototype). The one genuinely concurrent
 # access is the AI's MCP tools flipping `cells_dirty` from the internal-route
@@ -418,6 +423,32 @@ def pop_cur(key: str, default=None):
         if ov is not None:
             return ov.pop(key, default)
         return STATE.pop(key, default)
+
+
+def _paper(dialog: str | None = None) -> dict | None:
+    """The paper open beside `dialog` (default: this tab's)."""
+    return PAPERS.get((STATE["target_name"], dialog or cur("dialog")))
+
+
+def _set_paper(p: dict | None, dialog: str | None = None) -> None:
+    """Open `p` beside `dialog` (default: this tab's), or close what is open there."""
+    key = (STATE["target_name"], dialog or cur("dialog"))
+    with _STATE_LOCK:
+        if p is None:
+            PAPERS.pop(key, None)
+        else:
+            PAPERS[key] = p
+
+
+def _finish_paper(job: dict, new: dict) -> None:
+    """A conversion ended (daemon thread): show `new` where `job` was still waiting. It
+    is nowhere if it was closed, or another paper was opened there meanwhile."""
+    with _STATE_LOCK:
+        if job.get("dialog") and "source" in new:      # its dialog may have been renamed
+            new["dialog"] = job["dialog"]
+        for held in (PAPERS, *(d["papers"] for d in _DELETED)):
+            for k in [k for k, p in held.items() if p is job]:
+                held[k] = new
 
 
 def _mark_cells_dirty() -> None:
@@ -2616,7 +2647,7 @@ def _paper_sections(p: dict) -> list[str]:
 def PaperPanel():
     """Left reading column: the open paper as rendered markdown, or a converting
     spinner that polls until ready. Selecting text shows an 'Ask AI' button."""
-    p = STATE.get("paper")
+    p = _paper()
     if not p:
         return Div(cls="paper", id="paperPanel")
     actions = []
@@ -2804,7 +2835,7 @@ def Page():
                           aria_label="Toggle paper viewer",
                           title="Show/hide the paper (PDF / markdown) viewer",
                           onclick="toggleCol('no-paper','dandelion_nopaper')")
-                     if STATE.get("paper") else
+                     if _paper() else
                      (A(_icon("book"), href="/paper/reopen", cls="gear tgl icon-btn", id="tgl-paper",
                         title="Reopen this dialog's paper",
                         onclick="try{localStorage.removeItem('dandelion_nopaper')}catch(e){}")
@@ -2887,12 +2918,12 @@ def Page():
                 Div(cls="gutter gutter-side", data_resize="side"),
                 PaperPanel(),
                 Div(cls="gutter gutter-paper", data_resize="paper"),
-                Div(banner, *store_notes, Stream(), Composer(), cls="main"),
+                Div(banner, *store_notes, _undo_notice(), Stream(), Composer(), cls="main"),
                 Div(cls="gutter gutter-toc", data_resize="toc"),
                 Div(Div("Contents", cls="toc-head"), Div(id="tocList", cls="toc-list"),
                     cls="toc", id="toc"),
                 cls="cols"),
-            cls="app" + (" paper-open" if STATE.get("paper") else ""),
+            cls="app" + (" paper-open" if _paper() else ""),
         ),
             # The address names the dialog: a reload shows this one again (and never
             # repeats a POST or /new), and requests tell the server which tab they're from.
@@ -3435,9 +3466,12 @@ def _rename_one(old: str, new: str) -> None:
         for going in (_ANSWERS, STATE["pending_run"]):
             for d, mid in [k for k in going if k[0] == old]:
                 going[(new, mid)] = going.pop((d, mid))
-        paper = STATE.get("paper")
-        if paper and paper.get("dialog") == old:
-            paper["dialog"] = new
+        target = STATE["target_name"]
+        if (target, old) in PAPERS:
+            PAPERS[(target, new)] = PAPERS.pop((target, old))
+        for (t, _), paper in PAPERS.items():
+            if t == target and paper.get("dialog") == old:
+                paper["dialog"] = new
     _MOVED.pop(new, None)
     _MOVED[old] = new
     _move_paper_source(old, new)
@@ -3621,20 +3655,89 @@ def new_dialog():
     return Page()
 
 
+# What was deleted lately, newest last, each entry one press of Delete: {id, at, backend,
+# dialogs: [name], papers: {name: open paper}, sources: {name: its paper's source}}.
+_DELETED: list[dict] = []
+_DELETED_ID = itertools.count(1)
+UNDELETE_SECS = 600
+
+
+def _undo_notice():
+    """"Deleted “x”. Undo", on every page for a while after a deletion."""
+    d = next((d for d in reversed(_DELETED) if d["backend"] is STATE["backend"]
+              and time.monotonic() - d["at"] < UNDELETE_SECS), None)
+    if d is None:
+        return None
+    n = len(d["dialogs"])
+    what = f"“{d['dialogs'][0]}”" if n == 1 else f"{n} dialogs"
+    return Div(Span(f"Deleted {what}."),
+               Form(Input(type="hidden", name="id", value=str(d["id"])),
+                    Button("Undo", type="submit", cls="cell-btn run"),
+                    Button("✕", type="submit", cls="gear", formaction="/dialog/undelete/dismiss",
+                           title="Hide this message", aria_label="Hide this message"),
+                    method="post", action="/dialog/undelete"),
+               cls="undo-notice", id="undo-notice", role="status")
+
+
+def _take_deleted(id: str) -> dict | None:
+    with _STATE_LOCK:
+        d = next((d for d in _DELETED if str(d["id"]) == id), None)
+        if d is not None:
+            _DELETED.remove(d)
+    return d
+
+
+@rt("/dialog/undelete", methods=["post"])
+def dialog_undelete(id: str = ""):
+    """Bring back the dialogs of one deletion, where they were, and open the first."""
+    d, backend = _take_deleted(id), STATE["backend"]
+    if d is None or d["backend"] is not backend:
+        set_cur("flash", "Nothing to undo.")
+        return Page()
+    back = {}
+    for name in reversed(d["dialogs"]):          # last out, first in: the order comes back too
+        if new := backend.restore_dialog(name):
+            back[name] = new
+            _MOVED.pop(new, None)
+            if name in d["papers"]:
+                _set_paper(d["papers"][name], new)
+            if name in d["sources"]:
+                _record_paper_source(new, d["sources"][name])
+    if back:
+        groupslib.refresh()
+        _set_dialog(back[next(n for n in d["dialogs"] if n in back)])
+        set_cur("flash", "Restored. Run the code cells again to get the variables back.")
+    return Page()
+
+
+@rt("/dialog/undelete/dismiss", methods=["post"])
+def dialog_undelete_dismiss(id: str = ""):
+    _take_deleted(id)
+    return Page()
+
+
 def _delete_dialogs(targets: list[str]):
     """Delete each dialog in `targets`; if the active one is among them, fall back
     to a survivor (or a fresh demo/welcome if none remain)."""
     backend = STATE["backend"]
     if hasattr(backend, "delete_dialog"):
+        gone = []
         for d in targets:
-            backend.delete_dialog(d)
+            if backend.delete_dialog(d):
+                gone.append(d)
             _MOVED[d] = None
+        if gone:
+            entry = {"id": next(_DELETED_ID), "at": time.monotonic(), "backend": backend,
+                     "dialogs": gone,
+                     "sources": {d: r for d in gone if (r := _paper_source_for(d))}}
+            with _STATE_LOCK:                      # a paper still converting is handed over whole
+                entry["papers"] = {d: p for d in gone
+                                   if (p := PAPERS.pop((STATE["target_name"], d), None))}
+                _DELETED[:] = [x for x in _DELETED
+                               if entry["at"] - x["at"] < UNDELETE_SECS] + [entry]
     if hasattr(backend, "reset"):                  # its variables go too; the kernel may be down
         threading.Thread(target=lambda: [backend.reset(d) for d in targets], daemon=True).start()
     with _STATE_LOCK:
-        paper = STATE.get("paper")
-        if paper and paper.get("dialog") in targets:
-            paper.pop("dialog")
         for k in [k for k in STATE["pending_run"] if k[0] in targets]:
             del STATE["pending_run"][k]
     for d in targets:
@@ -4732,12 +4835,12 @@ def blog_site(path: str):
 
 def _convert_paper_async(path: str, name: str | None = None, dialog: str | None = None):
     """Convert a PDF in a background thread (marker can take a while), updating
-    STATE['paper'] from 'converting' to 'ready'/'error'. The panel polls.
+    this dialog's paper from 'converting' to 'ready'/'error'. The panel polls.
     `dialog` re-links a reopened paper to its dialog so imports continue there."""
     name = name or os.path.basename(path)
     link = {"dialog": dialog} if dialog else {}
-    with _STATE_LOCK:
-        STATE["paper"] = job = {"name": name, "status": "converting", "source": path, **link}
+    job = {"name": name, "status": "converting", "source": path, **link}
+    _set_paper(job)
 
     def work():
         try:
@@ -4748,11 +4851,7 @@ def _convert_paper_async(path: str, name: str | None = None, dialog: str | None 
             _dbg(f"paper convert failed for {path!r}: {e}")
             new = {"name": name, "status": "ready", "md": f"Could not open: {e}",
                    "engine": "error"}
-        with _STATE_LOCK:                        # daemon thread → take the lock
-            if STATE["paper"] is job:            # else closed, or another one was opened
-                if job.get("dialog") and "source" in new:
-                    new["dialog"] = job["dialog"]
-                STATE["paper"] = new
+        _finish_paper(job, new)
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -4777,8 +4876,8 @@ def _convert_url_async(url: str, name: str, dialog: str | None = None):
     lifecycle as a PDF: 'converting' → 'ready'/'error', polled by the panel).
     `dialog` re-links a reopened paper to its dialog so imports continue there."""
     link = {"dialog": dialog} if dialog else {}
-    with _STATE_LOCK:
-        STATE["paper"] = job = {"name": name, "status": "converting", "source": url, **link}
+    job = {"name": name, "status": "converting", "source": url, **link}
+    _set_paper(job)
 
     def work():
         try:
@@ -4793,11 +4892,7 @@ def _convert_url_async(url: str, name: str, dialog: str | None = None):
             _dbg(f"url convert failed for {url!r}: {e}")
             new = {"name": name, "status": "ready", "engine": "error",
                    "md": f"Could not open `{url}`:\n\n```\n{e}\n```"}
-        with _STATE_LOCK:                        # daemon thread → take the lock
-            if STATE["paper"] is job:            # else closed, or another one was opened
-                if job.get("dialog") and "source" in new:
-                    new["dialog"] = job["dialog"]
-                STATE["paper"] = new
+        _finish_paper(job, new)
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -4919,16 +5014,12 @@ def paper_open(pdf: UploadFile = None, path: str = "", url: str = ""):
     if path.strip():                             # a local file path (kept for callers/tests)
         src = os.path.expanduser(path.strip())
         if not _paper_path_allowed(src):
-            with _STATE_LOCK:
-                STATE["paper"] = {"name": os.path.basename(src) or src, "status": "ready",
-                                  "engine": "error",
-                                  "md": f"**Refused:** `{src}` is outside the allowed "
-                                        f"directory (home, the papers cache, or "
-                                        f"$DANDELION_PAPER_DIR)."}
+            _set_paper({"name": os.path.basename(src) or src, "status": "ready", "engine": "error",
+                        "md": f"**Refused:** `{src}` is outside the allowed directory "
+                              f"(home, the papers cache, or $DANDELION_PAPER_DIR)."})
         elif not os.path.exists(src):
-            with _STATE_LOCK:
-                STATE["paper"] = {"name": os.path.basename(src) or src, "status": "ready",
-                                  "engine": "error", "md": f"**File not found:** `{src}`"}
+            _set_paper({"name": os.path.basename(src) or src, "status": "ready",
+                        "engine": "error", "md": f"**File not found:** `{src}`"})
         else:
             _convert_paper_async(src, os.path.basename(src))
     return Page()
@@ -4953,7 +5044,7 @@ def paper_asset(key: str, name: str):
 
 @rt("/paper/close")
 def paper_close():
-    STATE["paper"] = None
+    _set_paper(None)
     return Page()
 
 
@@ -5022,6 +5113,7 @@ def _paper_dialog(backend, p: dict) -> str:
         backend.messages(dialog)
         p["dialog"] = dialog
         _record_paper_source(dialog, p)
+    _set_paper(p, dialog)                            # the reader goes there with it
     return dialog
 
 
@@ -5043,7 +5135,7 @@ def paper_step():
     *next* section of the open paper into the notebook as a note, plus an empty
     code cell to reimplement it yourself. Advances a cursor so each click brings
     the next piece — small steps, instead of dumping the whole paper at once."""
-    p = STATE.get("paper")
+    p = _paper()
     if not p or p.get("status") != "ready" or not (p.get("md") or "").strip():
         return Page()
     sections = _paper_sections(p)                # cached; same split the panel counts
@@ -5061,7 +5153,7 @@ def paper_import_selection(text: str = ""):
     note + a code cell to reimplement it — cherry-pick the parts that matter,
     instead of stepping through the whole paper."""
     text = (text or "").strip()
-    p = STATE.get("paper")
+    p = _paper()
     if text and p and p.get("status") == "ready":
         _append_passage(p, text)
     return Page()
@@ -5072,7 +5164,7 @@ def paper_import(mode: str = "para"):
     """Import the open paper into a new dialog as note cells, then switch to it.
     mode='para' → one cell per paragraph/block; mode='section' → one cell per
     heading-and-its-content. Headings become the dialog's table of contents."""
-    p = STATE.get("paper")
+    p = _paper()
     if not p or p.get("status") != "ready" or not (p.get("md") or "").strip():
         return Page()
     chunks = (paperlib.split_sections if mode == "section" else paperlib.split_blocks)(p["md"])
@@ -5082,6 +5174,7 @@ def paper_import(mode: str = "para"):
     for c in chunks:
         backend.add(name, c, "note")
     _set_dialog(name)
+    _set_paper(p, name)
     p.setdefault("dialog", name)                 # panel stays open — ✕ closes it, and
     _record_paper_source(name, p)                # further highlight imports join this dialog
     return Page()

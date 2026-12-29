@@ -282,3 +282,41 @@ def test_cell_source_survives_for_inspect():
     out, _ = kernel_server.run_code(dialog, "1 / 0")
     assert "ZeroDivisionError" in out
     assert kernel_server.KERNELS.pop(dialog)
+
+
+def test_an_error_says_which_line_failed():
+    def run(code):
+        return kernel_server.run_code("test/errors", code)[0]
+    try:
+        run("def f(x):\n    return 1 / x\n\nclass Boom(Exception):\n    pass")
+        out = run("print('hi', end='')\nf(0)")
+        assert out.startswith("hi\nTraceback") and out.endswith("\nZeroDivisionError: division by zero")
+        assert "  This cell, line 2\n    f(0)\n" in out
+        assert "  An earlier cell, line 2, in f\n    return 1 / x\n" in out
+        assert "kernel_server" not in out and "dialog-cell" not in out
+        # the error behind it too; a class made in a cell goes by its own name
+        out = run("import json\ntry:\n    json.loads('{')\nexcept Exception as e:\n    raise Boom('no') from e")
+        assert "This cell, line 3" in out and 'File "json/decoder.py"' in out
+        assert "direct cause" in out and out.endswith("\nBoom: no")
+        out = run("x = 1\ny = = 2")
+        assert out.startswith("  This cell, line 2\n    y = = 2\n") and out.endswith("SyntaxError: invalid syntax")
+        assert run("  x = 1\n y = 2").splitlines()[-1].startswith("IndentationError: ")
+        out = run("!echo a\nx = = 1")                        # a shell line above changes nothing
+        assert "This cell, line 2" in out and "__dandelion_sh__" not in out
+        assert run("raise SystemExit(3)") == "SystemExit: 3"
+        out = run("class B(Exception):\n    def __str__(self): raise ValueError\nraise B()")
+        assert "This cell, line 3" in out and out.endswith("B: <exception str() failed>")
+        assert len(run("def h(n): return h(n)\nh(0)")) < 1500    # not a thousand times the same line
+    finally:
+        kernel_server.KERNELS.pop("test/errors", None)
+
+
+def test_a_long_way_through_a_library_is_shortened(tmp_path, monkeypatch):
+    (tmp_path / "deep_lib.py").write_text(
+        "def go(n):\n    if n == 0:\n        raise ValueError('deep')\n    return [go, back][n % 2](n - 1)\n"
+        "def back(n):\n    return go(n)\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    out, _ = kernel_server.run_code("test/deep", "import deep_lib\ndeep_lib.go(8)")
+    kernel_server.KERNELS.pop("test/deep", None)
+    assert "  This cell, line 2\n" in out and "more steps inside libraries\n" in out
+    assert out.count("deep_lib.py") == 2 and out.endswith("\n    raise ValueError('deep')\nValueError: deep")

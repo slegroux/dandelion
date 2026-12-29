@@ -1236,6 +1236,8 @@ class _InMemoryBackend:
         # Deleted cells, newest last: (dialog, prev_cell_id_or_None, msg) — the
         # anchor is the id of the cell above, so undo() ('z') re-inserts correctly.
         self._undo: list[tuple[str, str | None, Msg]] = []
+        # Deleted dialogs, newest last: (name, position, cells, was it local-only).
+        self._deleted: list[tuple[str, int, list[Msg], bool]] = []
         if store_key:
             _LATEST[store_key] = self
 
@@ -1462,15 +1464,42 @@ class _InMemoryBackend:
         with _SAVE_LOCK:
             if dialog not in self._dialogs:
                 return False
-            del self._dialogs[dialog]
+            at = list(self._dialogs).index(dialog)
+            msgs = self._dialogs.pop(dialog)
             key = getattr(self, "_store_key", None)      # drop any stale private entry
-            if key:
-                names = _read_private_dialogs(key)
-                if dialog in names:
-                    names.discard(dialog)
-                    _write_private_dialogs(key, names)
+            names = _read_private_dialogs(key) if key else set()
+            self._deleted.append((dialog, at, msgs, dialog in names))
+            del self._deleted[:-50]
+            if dialog in names:
+                names.discard(dialog)
+                _write_private_dialogs(key, names)
             self._save()
             return True
+
+    def restore_dialog(self, dialog: str) -> str | None:
+        """Bring back the dialog of this name deleted last, with its cells and in its old
+        place. Returns its name, "<name> (restored)" if the old one is in use again, or
+        None if it isn't remembered. A local-only dialog is local-only from the first write."""
+        with _SAVE_LOCK:
+            i = next((i for i in range(len(self._deleted) - 1, -1, -1)
+                      if self._deleted[i][0] == dialog), None)
+            if i is None:
+                return None
+            _, at, msgs, private = self._deleted[i]
+            name, n = dialog, 1
+            while self._dialogs.get(name):               # an empty one is replaced
+                name, n = f"{dialog} (restored{'' if n == 1 else f' {n}'})", n + 1
+            key = getattr(self, "_store_key", None)
+            if private and key:
+                _write_private_dialogs(key, _read_private_dialogs(key) | {name})
+            self._dialogs.pop(name, None)
+            after = list(self._dialogs)[at:]
+            self._dialogs[name] = msgs
+            for d in after:                              # to the end, in order: behind it
+                self._dialogs[d] = self._dialogs.pop(d)
+            del self._deleted[i]
+            self._save()
+            return name
 
     def is_private(self, dialog: str) -> bool:
         """Whether `dialog` is kept local-only (out of the committed/synced store)."""

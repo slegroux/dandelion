@@ -361,6 +361,10 @@ Every message is a live cell, like a notebook:
 - **Run / re-run** — hover a cell for **Run**, **＋** (insert a cell) and **⋯**
   (everything else: change type, what the AI sees, copy, delete), or press **Cmd/Ctrl+Enter** while editing. Code re-executes in the
   persistent kernel namespace; an *Ask AI* cell re-asks with the edited prompt.
+- **Errors** show the line that failed, how the code got there (also through functions
+  from earlier cells), and the error itself last.
+- **Deleting a dialog** (its **⋯** menu in the sidebar) can be undone: **Undo** stays at
+  the top of the page for 10 minutes, or until Dandelion restarts.
 
 Edits and runs swap only the conversation (via htmx), so re-running a cell never
 reloads the whole page.
@@ -787,6 +791,9 @@ toolbar pops up:
   skip the rest of the paper.
 - **Ask AI ↗** — drop the quoted passage into the composer (Ask AI mode), so your
   next question carries it as context.
+
+Each dialog has its own paper: another dialog, in this tab or another, shows the one
+opened there, or none. Importing takes the paper along to the dialog it creates.
 
 You can hide the paper text with the **▾** toggle (the header — name, controls —
 stays put) to give the notebook more room. Closing the panel entirely (**✕**)
