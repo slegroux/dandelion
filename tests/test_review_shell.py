@@ -40,7 +40,8 @@ def test_exit_code(dialog):
 
 
 def test_plain_syntax_error_reported(dialog):
-    assert run(dialog, "def (:").startswith("SyntaxError")
+    out = run(dialog, "def (:")
+    assert out.startswith("  This cell, line 1\n") and out.endswith("\nSyntaxError: invalid syntax")
 
 
 def test_env_uses_kernel_python(dialog):
