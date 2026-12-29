@@ -243,6 +243,11 @@ a.conv-dup{box-sizing:border-box}
 select.tsel{appearance:none;background:var(--chip);border:1px solid var(--line);border-radius:999px;
   padding:6px 30px 6px 12px;font-size:13px;cursor:pointer;color:var(--ink)}
 .banner{background:var(--warn-bg);border-bottom:1px solid var(--warn-line);color:var(--warn-ink);padding:8px 22px;font-size:13px}
+.undo-notice{display:flex;align-items:center;gap:12px;background:var(--chip);border-bottom:1px solid var(--line);
+  color:var(--ink);padding:6px 22px;font-size:13px}
+.undo-notice span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.undo-notice .gear{border:0;background:none}
+.undo-notice form{display:flex;align-items:center;gap:8px;margin:0;flex:none}
 /* conversation */
 .stream{flex:1;overflow:auto;padding:14px 0}
 .wrap{max-width:760px;margin:0 auto;padding:0 22px}

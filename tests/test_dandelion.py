@@ -2126,12 +2126,12 @@ def test_paper_split_is_memoized_on_state(monkeypatch):
     monkeypatch.setattr(app.paperlib, "split_sections",
                         lambda md, blocks=None: (calls.__setitem__("sections", calls["sections"] + 1)
                                                  or real_s(md, blocks)))
-    app.STATE["paper"] = {"name": "p.pdf", "status": "ready",
-                          "md": "# A\n\na\n\n# B\n\nb", "engine": "marker"}
+    app._set_paper({"name": "p.pdf", "status": "ready",
+                    "md": "# A\n\na\n\n# B\n\nb", "engine": "marker"})
     from fasthtml.common import to_xml
     to_xml(app.PaperPanel()); to_xml(app.PaperPanel()); to_xml(app.PaperPanel())   # 3 renders
     assert calls["blocks"] == 1 and calls["sections"] == 1      # split once, not per render
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_empty_conversion_is_not_cached(monkeypatch, tmp_path):
@@ -2257,16 +2257,16 @@ def test_url_name_is_readable():
 
 def test_paper_open_route_accepts_url(monkeypatch):
     import time, dandelion.app as app
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     monkeypatch.setattr(app.paperlib, "convert_url", lambda u: ("# Web\n\npara", "trafilatura"))
     app.paper_open(url="https://blog.example.com/great-post")
     for _ in range(100):
-        if (app.STATE["paper"] or {}).get("status") == "ready":
+        if (app._paper() or {}).get("status") == "ready":
             break
         time.sleep(0.02)
-    assert app.STATE["paper"]["md"] == "# Web\n\npara"
-    assert app.STATE["paper"]["name"] == "great-post" and app.STATE["paper"]["source"].endswith("great-post")
-    app.STATE["paper"] = None
+    assert app._paper()["md"] == "# Web\n\npara"
+    assert app._paper()["name"] == "great-post" and app._paper()["source"].endswith("great-post")
+    app.PAPERS.clear()
 
 
 def test_paper_uses_marker_when_available(monkeypatch, tmp_path):
@@ -2328,30 +2328,30 @@ def test_paper_asset_route_serves_and_guards(monkeypatch, tmp_path):
 def test_paper_panel_states():
     import dandelion.app as app
     from fasthtml.common import to_xml
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     assert 'id="paperPanel"' in to_xml(app.PaperPanel())
-    app.STATE["paper"] = {"name": "p.pdf", "status": "converting"}
+    app._set_paper({"name": "p.pdf", "status": "converting"})
     h = to_xml(app.PaperPanel())
     assert "Converting" in h and "/paper/status" in h               # polling spinner
-    app.STATE["paper"] = {"name": "p.pdf", "status": "ready",
-                          "md": "# Title\n\nsome **bold** body", "engine": "marker"}
+    app._set_paper({"name": "p.pdf", "status": "ready",
+                    "md": "# Title\n\nsome **bold** body", "engine": "marker"})
     h = to_xml(app.PaperPanel())
     assert "<h1>Title</h1>" in h and "paperBody" in h               # rendered markdown
     # blocks carry their source markdown so a highlight imports real md, not plain text
     assert 'class="pblock"' in h and 'data-md="# Title"' in h
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_step_brings_one_section_at_a_time():
     import dandelion.app as app
     md = "# A\n\nalpha body\n\n# B\n\nbeta body"     # split_sections -> 2 sections
-    app.STATE["paper"] = {"name": "x.pdf", "status": "ready", "md": md, "engine": "marker"}
+    app._set_paper({"name": "x.pdf", "status": "ready", "md": md, "engine": "marker"})
 
     from fasthtml.common import to_xml
     page = to_xml(app.paper_step())                   # step 1
-    dlg = app.STATE["paper"]["dialog"]
+    dlg = app._paper()["dialog"]
     cells = app.STATE["backend"].messages(dlg)
-    assert app.STATE["paper"]["step"] == 1
+    assert app._paper()["step"] == 1
     assert [c.msg_type for c in cells] == ["note", "code"]      # section + reimplement cell
     assert "# A" in cells[0].content and "alpha body" in cells[0].content
     assert cells[1].content == ""                              # empty code cell to fill in
@@ -2360,21 +2360,21 @@ def test_paper_step_brings_one_section_at_a_time():
 
     app.paper_step()                                  # step 2 → same dialog, next section
     cells = app.STATE["backend"].messages(dlg)
-    assert app.STATE["paper"]["step"] == 2
+    assert app._paper()["step"] == 2
     assert [c.msg_type for c in cells] == ["note", "code", "note", "code"]
     assert "# B" in cells[2].content
 
     app.paper_step()                                  # nothing left → no new cells
     assert len(app.STATE["backend"].messages(dlg)) == 4
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_import_selection_adds_note_and_code():
     import dandelion.app as app
-    app.STATE["paper"] = {"name": "sel.pdf", "status": "ready", "md": "# whole\n\nbig paper",
-                          "engine": "marker"}
+    app._set_paper({"name": "sel.pdf", "status": "ready", "md": "# whole\n\nbig paper",
+                    "engine": "marker"})
     app.paper_import_selection(text="  just this bit I care about  ")
-    dlg = app.STATE["paper"]["dialog"]
+    dlg = app._paper()["dialog"]
     cells = app.STATE["backend"].messages(dlg)
     assert [c.msg_type for c in cells] == ["note", "code"]
     assert cells[0].content == "just this bit I care about"      # trimmed selection
@@ -2382,7 +2382,7 @@ def test_paper_import_selection_adds_note_and_code():
     # empty / no-paper selections are no-ops
     app.paper_import_selection(text="   ")
     assert len(app.STATE["backend"].messages(dlg)) == 2
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_cell_export_route_toggles_directive_and_keeps_output():
@@ -2409,20 +2409,20 @@ def test_cell_export_route_ignores_non_code():
 
 def test_paper_step_noop_when_not_ready_or_empty():
     import dandelion.app as app
-    app.STATE["paper"] = {"name": "x.pdf", "status": "converting"}
+    app._set_paper({"name": "x.pdf", "status": "converting"})
     app.paper_step()
-    assert "dialog" not in app.STATE["paper"]            # nothing imported while converting
-    app.STATE["paper"] = {"name": "x.pdf", "status": "ready", "md": "   "}
+    assert "dialog" not in app._paper()            # nothing imported while converting
+    app._set_paper({"name": "x.pdf", "status": "ready", "md": "   "})
     app.paper_step()
-    assert "dialog" not in app.STATE["paper"]            # nothing imported from empty md
-    app.STATE["paper"] = None
+    assert "dialog" not in app._paper()            # nothing imported from empty md
+    app.PAPERS.clear()
 
 
 def test_paper_toggle_only_shows_when_a_paper_is_loaded(monkeypatch, tmp_path):
     import dandelion.app as app
     from fasthtml.common import to_xml
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))         # empty → no recorded sources
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     app.STATE["dialog"] = "plain/no-source"
     assert 'id="tgl-paper"' not in to_xml(app.Page())          # no paper, no source -> no 📖
     # a dialog with a recorded source but no open paper -> 📖 is a reopen link
@@ -2430,10 +2430,10 @@ def test_paper_toggle_only_shows_when_a_paper_is_loaded(monkeypatch, tmp_path):
     html = to_xml(app.Page())
     assert 'id="tgl-paper"' in html and "/paper/reopen" in html
     # a loaded paper -> 📖 is the show/hide toggle, not the reopen link
-    app.STATE["paper"] = {"name": "p.pdf", "status": "ready", "md": "# A\n\nx", "engine": "marker"}
+    app._set_paper({"name": "p.pdf", "status": "ready", "md": "# A\n\nx", "engine": "marker"})
     html = to_xml(app.Page())
     assert 'id="tgl-paper"' in html and "/paper/reopen" not in html
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_dialog_tree_nests_and_drops_empty_segments():
@@ -2503,14 +2503,14 @@ def test_paper_panel_shows_stepper_progress():
     import dandelion.app as app
     from fasthtml.common import to_xml
     md = "# A\n\na\n\n# B\n\nb\n\n# C\n\nc"            # 3 sections
-    app.STATE["paper"] = {"name": "p.pdf", "status": "ready", "md": md, "engine": "marker", "step": 1}
+    app._set_paper({"name": "p.pdf", "status": "ready", "md": md, "engine": "marker", "step": 1})
     h = to_xml(app.PaperPanel())
     assert "/paper/step" in h and "Next section" in h and "1/3" in h
     assert "paper-collapsed" in h and "dandelion_paperhidden" in h   # show/hide text toggle
-    app.STATE["paper"]["step"] = 3                    # all consumed
+    app._paper()["step"] = 3                    # all consumed
     h = to_xml(app.PaperPanel())
     assert "All 3 sections imported" in h and "/paper/step" not in h
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_open_and_close_routes(monkeypatch, tmp_path):
@@ -2521,12 +2521,12 @@ def test_paper_open_and_close_routes(monkeypatch, tmp_path):
     pdf = tmp_path / "a.pdf"; pdf.write_bytes(b"%PDF-1.4 fake")   # must exist now
     app.paper_open(path=str(pdf))
     for _ in range(100):
-        if (app.STATE["paper"] or {}).get("status") == "ready":
+        if (app._paper() or {}).get("status") == "ready":
             break
         time.sleep(0.02)
-    assert app.STATE["paper"]["status"] == "ready" and app.STATE["paper"]["md"] == "# Paper"
+    assert app._paper()["status"] == "ready" and app._paper()["md"] == "# Paper"
     app.paper_close()
-    assert app.STATE["paper"] is None
+    assert app._paper() is None
 
 
 def test_paper_open_accepts_upload(monkeypatch, tmp_path):
@@ -2534,15 +2534,15 @@ def test_paper_open_accepts_upload(monkeypatch, tmp_path):
     from starlette.testclient import TestClient
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))
     monkeypatch.setattr(app.paperlib, "convert", lambda p: ("# Uploaded", "marker"))
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     c = TestClient(app.app)
     c.post("/paper/open", files={"pdf": ("mypaper.pdf", b"%PDF-1.4 data", "application/pdf")})
     for _ in range(100):
-        if (app.STATE["paper"] or {}).get("status") == "ready":
+        if (app._paper() or {}).get("status") == "ready":
             break
         time.sleep(0.02)
-    assert app.STATE["paper"]["name"] == "mypaper.pdf" and app.STATE["paper"]["md"] == "# Uploaded"
-    app.STATE["paper"] = None
+    assert app._paper()["name"] == "mypaper.pdf" and app._paper()["md"] == "# Uploaded"
+    app.PAPERS.clear()
 
 
 def test_reupload_keeps_file_so_markdown_cache_hits(monkeypatch, tmp_path):
@@ -2569,8 +2569,8 @@ def test_paper_open_bad_path_reports_not_found(monkeypatch, tmp_path):
     import dandelion.app as app
     monkeypatch.setenv("DANDELION_PAPER_DIR", str(tmp_path))   # allow the dir so we
     app.paper_open(path=str(tmp_path / "nope.pdf"))          # reach the not-found path
-    assert app.STATE["paper"]["engine"] == "error" and "not found" in app.STATE["paper"]["md"].lower()
-    app.STATE["paper"] = None
+    assert app._paper()["engine"] == "error" and "not found" in app._paper()["md"].lower()
+    app.PAPERS.clear()
 
 
 def test_source_form_has_local_path_field():
@@ -2602,9 +2602,9 @@ def test_paper_open_refuses_path_outside_allowed_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("DANDELION_PAPER_DIR", str(tmp_path / "allowed"))
     outside = tmp_path / "secret.pdf"; outside.write_bytes(b"%PDF-1.4 secret")
     app.paper_open(path=str(outside))
-    assert app.STATE["paper"]["engine"] == "error"
-    assert "refused" in app.STATE["paper"]["md"].lower()
-    app.STATE["paper"] = None
+    assert app._paper()["engine"] == "error"
+    assert "refused" in app._paper()["md"].lower()
+    app.PAPERS.clear()
 
 
 # ---- import paper into notebook (one note cell per paragraph) ---------------
@@ -2621,16 +2621,16 @@ def test_split_blocks_paragraphs_and_fences():
 
 def test_paper_import_creates_one_note_per_block(monkeypatch):
     import dandelion.app as app
-    app.STATE["paper"] = {"name": "attention.pdf", "status": "ready",
-                          "md": "# Attention\n\nThe transformer.\n\n## Heads\n\nMulti-head."}
+    app._set_paper({"name": "attention.pdf", "status": "ready",
+                    "md": "# Attention\n\nThe transformer.\n\n## Heads\n\nMulti-head."})
     app.paper_import()
     dlg = app.STATE["dialog"]
     assert dlg == "paper/attention"
     cells = app.STATE["backend"].messages(dlg)
     assert [c.msg_type for c in cells] == ["note", "note", "note", "note"]
     assert cells[0].content == "# Attention" and cells[2].content == "## Heads"
-    assert app.STATE["paper"]["dialog"] == dlg   # panel stays open, linked to the dialog
-    app.STATE["paper"] = None
+    assert app._paper()["dialog"] == dlg   # panel stays open, linked to the dialog
+    app.PAPERS.clear()
 
 
 def test_paper_bulk_import_close_then_reopen(monkeypatch, tmp_path):
@@ -2639,47 +2639,47 @@ def test_paper_bulk_import_close_then_reopen(monkeypatch, tmp_path):
     monkeypatch.setenv("DANDELION_PAPER_DIR", str(tmp_path))   # path allowed for reopen
     monkeypatch.setattr(app.paperlib, "convert", lambda p: ("# Reopened", "marker"))
     pdf = tmp_path / "att.pdf"; pdf.write_bytes(b"%PDF-1.4 fake")
-    app.STATE["paper"] = {"name": "att.pdf", "status": "ready", "md": "# A\n\nx",
-                          "engine": "marker", "source": str(pdf)}
+    app._set_paper({"name": "att.pdf", "status": "ready", "md": "# A\n\nx",
+                    "engine": "marker", "source": str(pdf)})
     app.paper_import()                           # bulk import records dialog → source…
     dlg = app.STATE["dialog"]
-    assert app.STATE["paper"] is not None        # …and keeps the panel open
+    assert app._paper() is not None        # …and keeps the panel open
     assert app._paper_source_for(dlg)["source"] == str(pdf)
     app.paper_close()
-    assert app.STATE["paper"] is None            # ✕ still closes it
+    assert app._paper() is None            # ✕ still closes it
     app.paper_reopen()                           # 📖 brings it back from the source
     for _ in range(100):
-        if (app.STATE["paper"] or {}).get("status") == "ready":
+        if (app._paper() or {}).get("status") == "ready":
             break
         time.sleep(0.02)
-    p = app.STATE["paper"]
+    p = app._paper()
     assert p["md"] == "# Reopened" and p["dialog"] == dlg    # re-linked to its dialog
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_reopen_noop_without_recorded_source(monkeypatch, tmp_path):
     import dandelion.app as app
     monkeypatch.setenv("DANDELION_DATA", str(tmp_path))       # fresh dir → no sources.json
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     app.STATE["dialog"] = "plain/no-paper"
     app.paper_reopen()
-    assert app.STATE["paper"] is None
+    assert app._paper() is None
 
 
 def test_paper_import_dialog_named_after_paper_title():
     import dandelion.app as app
     # an arXiv-style source: the *name* is the id, the *title* is the first heading
-    app.STATE["paper"] = {"name": "1706.03762.pdf", "status": "ready",
-                          "md": "# Attention Is All *You* Need\n\nThe transformer."}
+    app._set_paper({"name": "1706.03762.pdf", "status": "ready",
+                    "md": "# Attention Is All *You* Need\n\nThe transformer."})
     app.paper_import()
     assert app.STATE["dialog"] == "paper/attention-is-all-you-need"
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
     # no heading in the conversion → fall back to the name
-    app.STATE["paper"] = {"name": "1706.03762.pdf", "status": "ready",
-                          "md": "plain extracted text\n\nmore text"}
+    app._set_paper({"name": "1706.03762.pdf", "status": "ready",
+                    "md": "plain extracted text\n\nmore text"})
     app.paper_import()
     assert app.STATE["dialog"] == "paper/1706-03762"     # arXiv id kept whole
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_paper_import_unique_dialog_name():
@@ -2776,14 +2776,14 @@ def test_split_sections_groups_under_headings():
 def test_paper_import_section_mode_fewer_cells_than_para():
     import dandelion.app as app
     md = "# Title\n\np1\n\np2\n\n## Sub\n\np3\n\np4"
-    app.STATE["paper"] = {"name": "x.pdf", "status": "ready", "md": md}
+    app._set_paper({"name": "x.pdf", "status": "ready", "md": md})
     app.paper_import(mode="section")
     sec_cells = len(app.STATE["backend"].messages(app.STATE["dialog"]))
-    app.STATE["paper"] = {"name": "x.pdf", "status": "ready", "md": md}
+    app._set_paper({"name": "x.pdf", "status": "ready", "md": md})
     app.paper_import(mode="para")
     para_cells = len(app.STATE["backend"].messages(app.STATE["dialog"]))
     assert sec_cells == 2 and para_cells == 6 and sec_cells < para_cells
-    app.STATE["paper"] = None
+    app.PAPERS.clear()
 
 
 def test_cell_insert_route_above_and_below_with_type():

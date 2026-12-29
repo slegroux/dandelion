@@ -17,7 +17,7 @@ def ui(monkeypatch):
         b.add(d, f"note in {d}", "note")
     monkeypatch.setitem(app.STATE, "backend", b)
     monkeypatch.setitem(app.STATE, "dialog", "a")
-    monkeypatch.setitem(app.STATE, "paper", None)
+    monkeypatch.setattr(app, "PAPERS", {})
     monkeypatch.setitem(app.STATE, "warning", None)
     monkeypatch.setattr(app, "_MOVED", {})
     c = TestClient(app.app)
@@ -92,12 +92,12 @@ def test_a_clashing_rename_is_a_passing_message(ui):
 def test_the_paper_goes_with_its_dialog(ui):
     b, c = ui
     app._record_paper_source("a", {"source": "http://x/p.pdf", "name": "p"})
-    app.STATE["paper"] = {"name": "p", "status": "ready", "md": "", "dialog": "a"}
+    app._set_paper({"name": "p", "status": "ready", "md": "", "dialog": "a"})
     c.post("/rename", data={"old": "a", "new": "a2"}, headers=_from("a"))
     assert app._paper_source_for("a2")["name"] == "p" and not app._paper_source_for("a")
-    assert app.STATE["paper"]["dialog"] == "a2"
+    assert app._paper()["dialog"] == "a2"
     c.post("/dialog/delete", data={"dialog": "a2"}, headers=_from("a2"))
-    assert not app._paper_source_for("a2") and "dialog" not in app.STATE["paper"]
+    assert not app._paper_source_for("a2") and not app.PAPERS
 
 
 def test_a_slow_paper_does_not_replace_the_one_opened_after_it(ui, monkeypatch):
@@ -113,10 +113,10 @@ def test_a_slow_paper_does_not_replace_the_one_opened_after_it(ui, monkeypatch):
     app._convert_paper_async("fast")
     gate.set()
     end = time.monotonic() + 5
-    while (app.STATE["paper"].get("status") != "ready") and time.monotonic() < end:
+    while (app._paper().get("status") != "ready") and time.monotonic() < end:
         time.sleep(0.01)
     time.sleep(0.05)
-    assert app.STATE["paper"]["md"] == "fast"
+    assert app._paper()["md"] == "fast"
 
 
 def test_deleting_a_dialog_clears_its_variables(ui):
@@ -207,3 +207,73 @@ def test_the_edited_by_ai_badge_follows_the_answer_not_the_name(ui):
     assert "edited by AI" in c.get("/open", params={"dialog": "a9"}).text
     c.post("/cell/copy", data={"id": m.id, "target": "b", "answer": "mine"}, headers=_from("a9"))
     assert "edited by AI" not in c.get("/open", params={"dialog": "a9"}).text
+
+
+def test_a_paper_stays_beside_the_dialog_it_was_opened_in(ui, monkeypatch):
+    b, c = ui
+    app._set_paper({"name": "p", "status": "ready", "md": "# T\n\nbody of p"}, "a")
+    assert "body of p" in c.get("/paper/status", headers=_from("a")).text
+    assert "body of p" not in c.get("/paper/status", headers=_from("b")).text
+    c.post("/paper/step", headers=_from("b"))                # nothing open here: nothing added
+    assert set(b.list_dialogs()) == {"a", "b"}
+    c.post("/paper/step", headers=_from("a"))                # goes on to the dialog it makes
+    assert "body of p" in c.get("/paper/status", headers=_from("paper/t")).text
+    app._set_paper({"name": "q", "status": "ready", "md": "body of q"}, "b")
+    c.get("/paper/close", headers={"Referer": "http://testserver/open?dialog=a"})
+    assert not app._paper("a") and app._paper("b")["name"] == "q" and app._paper("paper/t")
+    monkeypatch.setitem(app.STATE, "target_name", "another")
+    assert not app._paper("b")                               # same name, another target
+
+
+def test_a_deleted_dialog_can_be_undone(ui, monkeypatch):
+    import json
+    import re
+    b, c = ui
+    monkeypatch.setattr(app, "_DELETED", [])
+    b.add("c", "note in c", "note")
+    app._record_paper_source("a", {"source": "http://x/p.pdf", "name": "p"})
+    job = {"name": "p", "status": "converting", "source": "s"}
+    app._set_paper(job, "a")
+
+    def undo(page):
+        return {"id": re.search(r'name="id" value="(\d+)"|value="(\d+)" name="id"', page)[0]
+                .split('value="')[1].split('"')[0]}
+    r = c.post("/dialog/delete-bulk", data={"names": json.dumps(["a", "b"])}, headers=_from("a"))
+    assert "Deleted 2 dialogs" in r.text and b.list_dialogs() == ["c"]
+    app._finish_paper(job, {"name": "p", "status": "ready", "md": "done", "source": "s"})
+    r = c.post("/dialog/undelete", data=undo(r.text), headers=_from("c"))
+    assert b.list_dialogs() == ["a", "b", "c"] and b.messages("a")[0].content == "note in a"
+    assert 'data-dialog="a"' in r.text and "undo-notice" not in r.text
+    assert app._paper("a")["md"] == "done" and app._paper_source_for("a")["name"] == "p"
+    assert c.post("/send", data={"content": "y", "msg_type": "note"},
+                  headers=_from("a")).status_code == 200     # its tab works again
+    r = c.post("/dialog/delete", data={"dialog": "b"}, headers=_from("a"))
+    b.add("b", "another b", "note")                          # the name was used again
+    c.post("/dialog/undelete", data=undo(r.text), headers=_from("a"))
+    assert b.messages("b")[0].content == "another b"
+    assert b.messages("b (restored)")[0].content == "note in b"
+    r = c.post("/dialog/delete", data={"dialog": "c"}, headers=_from("a"))
+    r = c.post("/dialog/undelete/dismiss", data=undo(r.text), headers=_from("a"))
+    assert "undo-notice" not in r.text and "c" not in b.list_dialogs()
+    c.post("/dialog/delete", data={"dialog": "b"}, headers=_from("a"))
+    monkeypatch.setattr(app, "UNDELETE_SECS", 0)
+    assert "undo-notice" not in c.get("/open", params={"dialog": "a"}).text
+
+
+def test_undoing_a_local_only_dialog_never_shares_it(monkeypatch, tmp_path):
+    from dandelion import client
+    b = _InMemoryBackend("undo-test")
+    b.add("open", "x", "note")
+    b.add("secret", "private words", "note")
+    b.set_private("secret", True)
+    b.delete_dialog("secret")
+    b.messages("secret")                                     # an empty one took the name
+    seen = []
+    write = client._write_dir
+    monkeypatch.setattr(client, "_write_dir",
+                        lambda key, local, part: (seen.append((local, set(part))), write(key, local, part)))
+    assert b.restore_dialog("secret") == "secret" and b.is_private("secret")
+    assert all(local or "secret" not in names for local, names in seen) and seen
+    again = _InMemoryBackend("undo-test")                    # and it is on disk
+    assert again.messages("secret")[0].content == "private words" and again.is_private("secret")
+    assert b.restore_dialog("secret") is None

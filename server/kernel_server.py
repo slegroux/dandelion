@@ -49,6 +49,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import warnings
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -450,6 +451,77 @@ def _sh(cmd: str, capture: bool = False):
     return None
 
 
+_CELL_FILE = re.compile(r"<dialog-cell-\d+>")
+_LIB_DIR = re.compile(r"^.*/(?:site-packages|lib/python3\.\d+)/")     # numpy/linalg/_linalg.py is enough
+_FRAME = re.compile(r'^( *)File "(This cell|An earlier cell)", (line \d+)(?:, in <module>)?', re.M)
+_SKIPPED = re.compile(r'^( *)File "<skipped>", line (\d+), in steps$', re.M)
+
+
+def _error_line(e: BaseException) -> str:
+    try:
+        return f"{type(e).__name__}: {e}"
+    except Exception:  # noqa: BLE001 — a cell's own class whose __str__ fails
+        return f"{type(e).__name__}: <exception str() failed>"
+
+
+def _error_text(e: BaseException, filename: str, code: str, modname: str) -> str:
+    """The error as the cell shows it: which line failed, how the code got there, and
+    last the error itself. This server's own frames are left out, cells are named instead
+    of their made-up file names, and a long way through a library keeps its last steps."""
+    def label(f: str | None) -> str | None:
+        if f == filename:
+            return "This cell"
+        return "An earlier cell" if _CELL_FILE.fullmatch(f or "") else _LIB_DIR.sub("", f or "")
+
+    def tidy(te, seen: set) -> None:
+        if te is None or id(te) in seen:
+            return
+        seen.add(id(te))
+        frames, library = [], []
+
+        def flush() -> None:
+            if len(library) > 3:
+                n = len(library) - 2
+                frames.append(traceback.FrameSummary("<skipped>", n, "steps", line="", lookup_line=False))
+                del library[:n]
+            frames.extend(library)
+            library.clear()
+        for f in te.stack or ():
+            f.line                               # read the text while the file name is real
+            if f.filename == _execute.__code__.co_filename:
+                continue
+            if _CELL_FILE.fullmatch(f.filename):
+                flush()
+                f.filename = label(f.filename)
+                frames.append(f)
+            else:
+                f.filename = label(f.filename)
+                library.append(f)
+        flush()
+        te.stack = traceback.StackSummary.from_list(frames) if frames else None
+        if getattr(te, "filename", None):        # a SyntaxError names its file itself
+            te.filename = label(te.filename)
+            if "__dandelion_sh__" in (te.text or ""):        # show the `!` line as typed
+                lines = code.splitlines()
+                n = int(te.lineno or 0)
+                te.text, te.offset = (lines[n - 1] if 0 < n <= len(lines) else ""), None
+        tidy(te.__cause__, seen)
+        tidy(te.__context__, seen)
+        for sub in getattr(te, "exceptions", None) or ():
+            tidy(sub, seen)
+
+    try:
+        te = traceback.TracebackException.from_exception(e)
+        tidy(te, set())
+        text = "".join(te.format()).rstrip("\n")
+    except Exception as e2:  # noqa: BLE001 — never lose the error to its own formatting
+        _dbg(f"_error_text: {_error_line(e2)}")
+        return _error_line(e)
+    text = _FRAME.sub(r"\1\2, \3", text)
+    text = _SKIPPED.sub(r"\1… \2 more steps inside libraries", text)
+    return re.sub(rf"^{re.escape(modname)}\.", "", text, flags=re.M)    # a class defined in a cell
+
+
 def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | None:
     """Core execution shared by the sync (`run_code`) and async (`exec_start`)
     paths. Parses `code`, execs it into the dialog namespace, evals a trailing
@@ -475,8 +547,10 @@ def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | 
             except SyntaxError as e2:
                 problem = e2    # the rewrite keeps line numbers: report the real error
         if tree is None:
-            buf.write(f"SyntaxError: {problem}")
-            return f"SyntaxError: {problem}"
+            problem.filename = "This cell"
+            problem.__traceback__ = problem.__context__ = None     # only our own parsing
+            buf.write(_error_text(problem, "This cell", code, _modname(dialog)))
+            return f"{type(problem).__name__}: {problem}"
     last_expr = _split_last_expr(run_code_src, tree)
     filename = _cell_filename(code)       # the ORIGINAL source: tracebacks show `!ls`
     ns = _ns(dialog)
@@ -500,9 +574,12 @@ def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | 
                     else:
                         print(repr(val), file=buf)
     except (Exception, SystemExit) as e:  # noqa: BLE001 — surface kernel errors as output
-        print(f"{type(e).__name__}: {e}", file=buf)
-        _dbg(f"_execute: exec/eval raised: {type(e).__name__}: {e}")
-        err = f"{type(e).__name__}: {e}"
+        if buf.getvalue() and not buf.getvalue().endswith("\n"):
+            buf.write("\n")
+        err = _error_line(e)
+        print(err if isinstance(e, SystemExit) else _error_text(e, filename, code, _modname(dialog)),
+              file=buf)
+        _dbg(f"_execute: exec/eval raised: {err}")
     rich_out[:0] = _capture_figs()         # plots created during the cell, newest cell-state
     return err
 
