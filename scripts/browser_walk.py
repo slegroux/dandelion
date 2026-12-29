@@ -34,6 +34,14 @@ if "auth" in sys.argv:
     print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}})); sys.exit()
 q = sys.stdin.read() if "--input-format" in sys.argv else sys.argv[-1]
 out = lambda **k: print(json.dumps(k), flush=True)
+if '"control_request"' in q:                    # which models the account has
+    e = ["low", "medium", "high", "xhigh", "max"]
+    m = lambda v, n: dict(value=v, displayName=n, supportedEffortLevels=e)
+    out(type="control_response", response=dict(subtype="success", request_id="models", response=dict(
+        account=dict(subscriptionType="max", apiProvider="firstParty"),
+        models=[m("default", "Default"), m("opus", "Opus 9.1"), m("haiku", "Haiku 9"),
+                m("claude-opus-8-2", "Opus 8.2")])))
+    sys.exit()
 if "FAIL" in q:
     print("not signed in", file=sys.stderr); sys.exit(1)
 def rewrite():                                  # edits the first answer with the real cell tools
@@ -230,6 +238,7 @@ def notes_render_and_esc_saves(pg, w):
     cell(pg, 0).locator("h1").click()
     ta = cell(pg, 0).locator("textarea")
     expect(ta).to_be_focused()
+    expect(pg.locator(".htmx-settling, .htmx-added")).to_have_count(0)   # its buttons work from here
     ta.press("End")
     ta.fill("# Changed")
     ta.press("Escape")
@@ -483,7 +492,7 @@ def settings_and_libraries(pg, w):
     pg.goto(f"{w.base}/settings")
     expect(pg.get_by_text("Claude subscription")).to_be_visible()
     labels = pg.locator("select[name=default_model] option").all_text_contents()
-    assert "Claude API · Opus 5.6" in labels and "Claude API · Fable 5.2" in labels, labels
+    assert "Claude · Haiku 9 high" in labels and not any("Fable" in t for t in labels), labels  # what the account has
     pg.get_by_role("button", name=re.compile("^Save")).first.click()
     expect(pg.locator(".saved").first).to_be_visible()
     backups = pg.locator("#backups")
@@ -573,6 +582,21 @@ def a_lost_connection_loses_no_text(pg, w):
     pg.locator("#composerInput").fill("")
     pg.goto(f"{w.base}/open?dialog={name}")
     expect(cell(pg, 0).locator(".note-view")).to_have_text("not saved yet")
+
+
+@step
+def the_picker_lists_what_the_account_has(pg, w):
+    new_dialog(pg, w)
+    picker = pg.locator("#modelPicker select")
+    expect(picker.locator("option", has_text="Claude · Opus 9.1 high")).to_have_count(1)
+    assert "Sonnet" not in picker.inner_text() and "Haiku 9 high" in picker.inner_text()
+    with pg.expect_response("**/model/select"):
+        picker.select_option("claude-opus-8-2-high")
+    send(pg, "which one are you?", "prompt")
+    expect(cell(pg, 0)).to_contain_text("Claude · Opus 8.2 high")
+    expect(cell(pg, 0).locator(".answer strong")).to_have_text("Answer")
+    with pg.expect_response("**/model/select"):
+        pg.locator("#modelPicker select").select_option("claude-opus-high")
 
 
 @step

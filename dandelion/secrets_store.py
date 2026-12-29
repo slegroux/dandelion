@@ -104,6 +104,8 @@ def get_key(provider_env: str) -> str | None:
 
 
 def key_for_model(model_id: str) -> str | None:
+    if str(model_id).startswith("claude-api-"):      # any model the Anthropic key can use
+        model_id = "claude"
     label_env = PROVIDERS.get(model_id)
     return get_key(label_env[1]) if label_env else None
 

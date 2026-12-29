@@ -34,10 +34,10 @@ from .targets import (get_target, list_targets, list_models, target_label,
 from .client import (connect, save_failure, build_context, collect_images, count_image_outputs,
                      est_tokens, _InMemoryBackend, MockBackend, HttpKernelBackend, KernelBusy)
 from .claude_cli import (stream as stream_claude, call as call_claude,
-                         cost_for, CLI_MODELS, AI_MODES, DEFAULT_MODE)
-from .codex_cli import stream as stream_codex, CLI_MODELS as CODEX_CLI_MODELS, RETIRED_LABELS
+                         cost_for, AI_MODES, DEFAULT_MODE)
+from .codex_cli import stream as stream_codex, RETIRED_LABELS
 from . import secrets_store, export, libraries, nbdev_export, scaffold, datadir
-from . import claude_cli, codex_cli
+from . import claude_cli, codex_cli, models as modelslib
 from . import groups as groupslib
 from . import paper as paperlib
 # Shared allowlist sanitizer (drops <script>, event handlers, javascript: URLs
@@ -593,9 +593,7 @@ _init_cell_tools()
 
 def _can_stream(backend, model) -> bool:
     """Stream local CLI-backed prompt answers on in-process backends."""
-    local_cli = model in (CLI_MODELS | CODEX_CLI_MODELS) \
-        or (isinstance(model, str) and (model.startswith("codex-") or model.startswith("claude-")))
-    return local_cli and isinstance(backend, _InMemoryBackend)
+    return _is_subscription_model(model) and isinstance(backend, _InMemoryBackend)
 
 
 def _apply_selected_model(backend, dialog, m) -> None:
@@ -1062,7 +1060,7 @@ def _model_label(mid: str | None, default: str | None = None) -> str:
                 return m["label"]
     except Exception as e:  # noqa: BLE001 — config issue: show the id rather than crash
         _dbg(f"_model_label({mid!r}) fell back to raw id: {e}")
-    return RETIRED_LABELS.get(mid) or default or mid
+    return RETIRED_LABELS.get(mid) or modelslib.label(mid) or default or mid
 
 
 def _rich_view(item):
@@ -2177,35 +2175,57 @@ STREAM_SEL_JS = _static_text("js/stream_sel.js")
 def _usable(mid: str) -> bool:
     """Whether this machine can reach the model: its command-line tool is installed, or
     its API key is set. A model we know nothing about counts as usable."""
-    if mid in CODEX_CLI_MODELS:
+    if codex_cli.is_cli_model(mid):
         return codex_cli.codex_bin() is not None
-    if mid in CLI_MODELS:
+    if claude_cli.is_cli_model(mid):
         return claude_cli.claude_bin() is not None
     if mid in secrets_store.PROVIDERS:
         return bool(secrets_store.key_for_model(mid))
     return True
 
 
-def ModelSelect():
-    """The models that can answer from here, the usual one of each family first. Settings
-    lists them all. With the kernel elsewhere its keys are unknown, so nothing is left out."""
-    models = list_models()
+def _runs_here() -> bool:
+    """Whether AI answers come from this computer's own sign-ins and keys."""
     target = getattr(STATE["backend"], "target", None)
-    if getattr(target, "backend", "kernel") == "kernel" and not getattr(target, "is_remote", False):
-        some = [m for m in models if _usable(m["id"])]
-        if some:
-            models = [m for m in models if m in some or m["id"] == STATE["model"]]
-    usual = lambda m: m["id"].endswith("-high") or not _is_subscription_model(m["id"])
-    opts = lambda ms: [Option(m["label"], value=m["id"], selected=(m["id"] == STATE["model"])) for m in ms]
-    first, rest = [m for m in models if usual(m)], [m for m in models if not usual(m)]
-    groups = [Optgroup(*opts(ms), label=label) for label, ms in (
-        ("Models", first), ("Faster (low) or deeper (max)", rest)) if ms]
+    return getattr(target, "backend", "kernel") == "kernel" and not getattr(target, "is_remote", False)
+
+
+def _model_choices() -> list[dict]:
+    """The models that can answer from here: what each sign-in and key can use, once the
+    providers have said so. With the kernel elsewhere its keys are unknown, so targets.yaml
+    stands as it is. The model in use is always there."""
+    listed = list_models()
+    if _runs_here():
+        modelslib.refresh()
+        models = [m for m in modelslib.offered(listed) if _usable(m["id"])]
+        if models:
+            if all(m["id"] != STATE["model"] for m in models):
+                models.append({"id": STATE["model"], "label": _model_label(STATE["model"]),
+                               "group": modelslib.MAIN})
+            return models
+    usual = lambda i: i.endswith("-high") or not _is_subscription_model(i)
+    return [{**m, "group": modelslib.MAIN if usual(m["id"]) else modelslib.EFFORT} for m in listed]
+
+
+def ModelSelect():
+    """The models that can answer from here, the usual one of each family first."""
+    models = _model_choices()
+    groups = [Optgroup(*[Option(m["label"], value=m["id"], selected=(m["id"] == STATE["model"]))
+                         for m in models if m["group"] == g], label=text)
+              for g, text in ((modelslib.MAIN, "Models"),
+                              (modelslib.EFFORT, "Faster (low) or deeper (max)"),
+                              (modelslib.OLDER, "Earlier versions"))
+              if any(m["group"] == g for m in models)]
     # Submitted with the send form (name="model"); also persisted on change via
     # hx_post so the picker is authoritative even without sending — a re-run of an
     # existing cell reads STATE["model"], not the composer form.
-    return Select(*groups, name="model", cls="msel",
+    # While the providers are being asked, the picker fetches itself again, once.
+    late = Span(hidden=True, hx_get="/model/picker", hx_trigger="load", hx_target="#modelPicker",
+                hx_swap="outerHTML") if _runs_here() and modelslib.pending() else ""
+    return Span(Select(*groups, name="model", cls="msel",
                   title="Which AI answers. Models that need a sign-in or a key appear once set up in Settings.",
-                  hx_post="/model/select", hx_trigger="change", hx_swap="none")
+                  hx_post="/model/select", hx_trigger="change", hx_swap="none"),
+                late, id="modelPicker")
 
 
 def ModeSelect():
@@ -2271,7 +2291,7 @@ def TitleEditor():
 
 def _is_subscription_model(mid: str) -> bool:
     """True for models served by a signed-in CLI (plan limits), not an API key."""
-    return mid in CLI_MODELS or mid in CODEX_CLI_MODELS
+    return claude_cli.is_cli_model(mid) or codex_cli.is_cli_model(mid)
 
 
 _AUTH_TTL = 30.0                 # seconds; Save shouldn't re-probe two slow CLIs
@@ -2420,10 +2440,11 @@ def _backups_card(msg=None, typed=""):
 
 
 def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
-    models = list_models()
-    label_of = {m["id"]: m["label"] for m in models}
-
+    modelslib.refresh(max_age=_AUTH_TTL)        # you may have just signed in or out
     cst, xst = _auth_probes()
+    modelslib.wait(5)
+    models = _model_choices()
+    label_of = {m["id"]: m["label"] for m in list_models()}
     plan = (cst["plan"] or "").capitalize()
     token = cst["method"] == "oauth_token"      # `claude setup-token`: billed to the plan too
     on_plan = token or cst["method"] == "claude.ai" or (not cst["method"] and bool(plan))
@@ -2453,7 +2474,7 @@ def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
                    status=cstatus, status_cls=ccls, login_cmd="claude auth login",
                    check_cmd="claude auth status",
                    install_hint="Install Claude Code (claude.com/claude-code), then sign in with: claude auth login",
-                   used_by="the “Claude · Fable / Sonnet / Opus” models",
+                   used_by="the “Claude · …” models",
                    note=("Dandelion hides ANTHROPIC_API_KEY from these calls, so they always use "
                          "your plan and never bill API credits.") if signed_in_claude and on_plan else "",
                    extra=claude_extra),
@@ -3245,6 +3266,7 @@ def _resolve_target_on_startup():
     """Resolve the configured target (config + network probe) when the server
     actually starts, so import stays side-effect-free (S8)."""
     _ensure_target()
+    modelslib.refresh()                      # so the first page already has the real list
 
 
 @rt("/vendor/{fname:path}")
@@ -3302,6 +3324,7 @@ def settings_post(ANTHROPIC_API_KEY: str = "", ZHIPU_API_KEY: str = "",
         val = (val or "").strip()
         if val:                              # blank = keep current (don't clear)
             secrets_store.save(env, val)
+            modelslib.refresh(max_age=0)     # a new key: other models
     if default_model:
         STATE["model"] = default_model
     if not (datadir.store_refusal() or save_failure()):    # it would drop what isn't saved yet
@@ -3807,6 +3830,16 @@ def dialog_delete_bulk(names: str = "[]"):
     return Page()
 
 
+@rt("/model/picker", methods=["get"])
+def model_picker():
+    """The picker again, once the providers have said which models they offer."""
+    modelslib.wait(20)
+    if modelslib.pending():                  # still waiting: 204 leaves the one there
+        from starlette.responses import Response
+        return Response(status_code=204)
+    return ModelSelect()
+
+
 @rt("/model/select", methods=["post"])
 def model_select(model: str = None):
     """Persist the AI-model picker's selection without sending. Keeps STATE the
@@ -3939,7 +3972,7 @@ def _answer_deltas(backend, dialog: str, m):
         images, notes, n_images = [], [], 0
     # the session is matched against the notebook, which has the question as typed
     asked = {"asked": m.content} if content != m.content else {}
-    if m.model in CODEX_CLI_MODELS:
+    if codex_cli.is_cli_model(m.model):
         if not n_images:
             return "", stream_codex(dialog, content, context, model=m.model, mode=m.ai_mode,
                                     **asked)

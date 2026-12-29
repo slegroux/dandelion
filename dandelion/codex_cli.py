@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -42,6 +43,15 @@ _CODEX_MODEL_CONFIG = {
     "codex-gpt-5.6-luna-low": ("gpt-5.6-luna", "low"),
 }
 CLI_MODELS = set(_CODEX_MODEL_CONFIG)
+# Any other model the account has: "codex-<model>-<effort>".
+_CLI_ID = re.compile(r"codex-([a-z]+-[a-z0-9.-]+)-(low|medium|high|xhigh|max|ultra)")
+
+
+def is_cli_model(mid) -> bool:
+    """Served by the `codex` command. Plain "codex" uses an API key."""
+    return isinstance(mid, str) and mid.startswith("codex-")
+
+
 # Out of the picker, but answers they wrote keep their name.
 RETIRED_LABELS = {"codex-gpt-5.5-high": "Codex · GPT-5.5 high",
                   "codex-gpt-5.5-xhigh": "Codex · GPT-5.5 xhigh"}
@@ -98,6 +108,50 @@ def auth_status(timeout: float = 5.0) -> dict:
     else:
         logged_in = None                    # usage error / crash: can't tell
     return {"installed": True, "logged_in": logged_in, "method": method}
+
+
+def list_models(timeout: float = 15.0) -> list[dict] | None:
+    """The models this sign-in can use, from `model/list` on `codex app-server`:
+    [{"value": what --model takes, "efforts": [...]}]. [] = not installed or signed out;
+    None = couldn't tell. Never raises, and sends no prompt."""
+    import subprocess
+    import threading
+    codex = codex_bin()
+    if codex is None or auth_status()["logged_in"] is False:
+        return []
+    asks = ({"id": 0, "method": "initialize", "params": {"clientInfo": {
+                "name": "dandelion", "title": "Dandelion", "version": "1"}}},
+            {"method": "initialized", "params": {}},
+            {"id": 1, "method": "model/list", "params": {}})
+    try:
+        p = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                             cwd=_cli_cwd())
+    except OSError:
+        return None
+    stop = threading.Timer(timeout, p.kill)          # it serves until told to stop
+    stop.start()
+    try:
+        p.stdin.write("".join(json.dumps(a) + "\n" for a in asks))
+        p.stdin.flush()
+        for line in p.stdout:
+            d = json.loads(line)
+            if d.get("id") == 1:
+                return [{"value": m["model"],
+                         "efforts": [e["reasoningEffort"] for e in m["supportedReasoningEfforts"]]}
+                        for m in d["result"]["data"] if not m.get("hidden")] or None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    finally:
+        stop.cancel()
+        p.kill()
+        p.wait()
+        p.stdout.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+    return None
 
 
 def _cli_cwd() -> str:
@@ -186,6 +240,8 @@ def _model_config(model_id: str | None) -> tuple[str | None, str]:
     """Map Dandelion model ids to concrete Codex CLI model + reasoning flags."""
     if model_id in _CODEX_MODEL_CONFIG:
         return _CODEX_MODEL_CONFIG[model_id]
+    if m := _CLI_ID.fullmatch(model_id or ""):
+        return m[1], m[2]
     env = os.environ.get("DANDELION_CODEX_CLI_MODEL")
     if env:
         return env, os.environ.get("DANDELION_CODEX_CLI_REASONING", "high")
