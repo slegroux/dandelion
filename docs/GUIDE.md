@@ -376,6 +376,13 @@ Every message is a live cell, like a notebook:
   persistent kernel namespace; an *Ask AI* cell re-asks with the edited prompt.
 - **Errors** show the line that failed, how the code got there (also through functions
   from earlier cells), and the error itself last.
+- **Folders** keep dialogs together in the sidebar. The folder icon next to **Dialogs** makes
+  one, with a first empty dialog in it (a folder exists while it holds a dialog), and the **+**
+  on a folder adds a dialog there. To move a dialog, drag it onto a folder, or choose
+  **Move to folder…** in its **⋯** menu and pick one or type a new name. For several, Shift- or
+  ⌘-click them, or choose **Select several** in the **⋯** menu. A folder's own **⋯** menu
+  renames, moves or deletes it, and it can be dragged onto another folder.
+- **Recent** lists the five dialogs changed last.
 - **Deleting a dialog** (its **⋯** menu in the sidebar) can be undone: **Undo** stays at
   the top of the page for 10 minutes, or until Dandelion restarts.
 

@@ -1,6 +1,7 @@
 """Sidebar editing: groups (name prefixes), their arrangement (groups.json),
 rename / move / new group, and the all-or-nothing group rename."""
 import json
+import re
 
 import pytest
 from fasthtml.common import to_xml
@@ -118,6 +119,38 @@ def test_move_dialog_between_groups_and_to_top(backend):
     assert backend.messages("mfcc")[0].content == "# audio/mfcc"  # cells travel with it
 
 
+def test_recent_lists_what_changed_last():
+    import os
+
+    from dandelion import client
+    bk = client._InMemoryBackend()
+    bk._store_key = "kernel"
+    names = [f"f{i}/same" for i in range(7)]
+    for n in names:
+        bk.add(n, "x", "note")
+    bk._save()
+    for i, n in enumerate(names):
+        os.utime(client._dialog_file(client._dir_path("kernel"), n), (1000 - i, 1000 - i))
+    app.STATE["backend"], app.STATE["dialog"] = bk, "f0/same"
+    recent = to_xml(app.Sidebar()).split('class="recent"')[1].split("tree-root")[0]
+    assert re.findall(r'data-dialog="(f\d/same)" data-leaf', recent) == names[:5]
+    assert 'class="conv-in">f3<' in recent                       # which "same" it is
+
+
+def test_move_several_at_once_all_or_nothing(backend):
+    before = sorted(backend.list_dialogs())
+    backend.add("other/mfcc", "x", "note")
+    for names in (["audio/mfcc", "other/mfcc"], ["speech/intro", "gone"]):     # clash; missing
+        assert app.sidebar_move_dialog(names=json.dumps(names), group="new").status_code == 400
+        assert sorted(set(backend.list_dialogs()) - {"other/mfcc"}) == before
+    for bad in ("nope", "[]", "[1]", "3"):
+        assert app.sidebar_move_dialog(names=bad, group="new").status_code == 400
+    r = _body(app.sidebar_move_dialog(names='["audio/mfcc", "speech/intro", "scratch"]', group="new"))
+    assert r["ok"] and r["open"] == "new/intro"                  # the open dialog moved too
+    assert {"new/mfcc", "new/intro", "new/scratch"} <= set(backend.list_dialogs())
+    assert backend.messages("new/mfcc")[0].content == "# audio/mfcc"
+
+
 def test_new_group_creates_first_dialog_and_opens_it(backend):
     r = _body(app.sidebar_new_group(" robotics / sim "))
     assert r["name"] == "robotics/sim/untitled"
@@ -165,7 +198,7 @@ def test_rename_group_refuses_clash_and_self_nesting(backend):
     backend.add("voice/intro", "x", "note")
     assert "already exists" in _body(app.sidebar_rename_group("speech", "voice"))["error"]
     assert "inside itself" in _body(app.sidebar_rename_group("speech", "speech/old"))["error"]
-    assert "No group" in _body(app.sidebar_rename_group("nope", "x"))["error"]
+    assert "No folder" in _body(app.sidebar_rename_group("nope", "x"))["error"]
     assert "speech/intro" in backend.list_dialogs()
 
 

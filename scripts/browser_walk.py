@@ -544,6 +544,64 @@ def duplicate_and_delete_a_dialog(pg, w):
     expect(notice).to_have_count(0)
 
 
+def drag(pg, src, dst) -> None:
+    """Drags like a hand: the list only starts a drag once the mouse has moved a little."""
+    a, b = src.bounding_box(), dst.bounding_box()
+    pg.mouse.move(a["x"] + 40, a["y"] + a["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(a["x"] + 46, a["y"] + a["height"] / 2 + 6, steps=4)
+    pg.mouse.move(b["x"] + 60, b["y"] + b["height"] / 2, steps=15)
+    expect(dst).to_have_class(re.compile("drop-into"))
+    pg.mouse.up()
+
+
+@step
+def folders_are_made_filled_moved_and_deleted(pg, w):
+    a, b = new_dialog(pg, w), new_dialog(pg, w)
+    la, lb = a.split("/")[-1], b.split("/")[-1]
+    row = lambda name: pg.locator(f".tree-root .conv-row[data-dialog='{name}']")  # noqa: E731
+    head = lambda path: pg.locator(f".folder[data-path='{path}'] > summary")  # noqa: E731
+    pick = pg.locator(".folder-pick")
+    expect(pg.locator(".recent .conv-row").first).to_contain_text(lb)
+    row(a).hover()                                              # Select several, then plain clicks
+    row(a).locator(".conv-dots").click()
+    menu = row(a).locator(".conv-menu")
+    expect(menu.locator(".conv-del")).to_be_in_viewport(ratio=1)     # the menu is not cut off
+    menu.get_by_role("button", name="Select several").click()
+    row(b).locator("a.conv").click()
+    expect(pg.locator("#selCount")).to_have_text("2 selected")
+    pg.locator(".sel-move").click()
+    pick.locator("input").fill("Walk folder")
+    expect(pick.locator("button.on")).to_have_text("New folder “Walk folder”")
+    pg.keyboard.press("Enter")
+    expect(row(f"Walk folder/{la}")).to_have_count(1)
+    expect(row(f"Walk folder/{lb}")).to_have_count(1)
+    expect(row(a)).to_have_count(0)
+    pg.get_by_role("button", name="New folder").click()
+    pg.locator(".side-edit").fill("Second folder")
+    pg.keyboard.press("Enter")
+    expect(row("Second folder/untitled")).to_be_visible()
+    head("Second folder").hover()                               # its + makes another one there
+    head("Second folder").locator(".grp-add").click()
+    expect(row("Second folder/untitled-2")).to_be_visible()
+    drag(pg, row("Second folder/untitled").locator("a.conv"), head("Walk folder"))
+    expect(row("Walk folder/untitled")).to_have_count(1)
+    drag(pg, head("Second folder"), head("Walk folder"))        # a folder, by dragging
+    expect(row("Walk folder/Second folder/untitled-2")).to_have_count(1)
+    head("Walk folder/Second folder").hover()                   # and back out, by its menu
+    head("Walk folder/Second folder").locator(".grp-dots").click()
+    pg.get_by_role("menuitem", name="Move folder…").click()
+    pick.get_by_role("button", name="Top level").click()
+    expect(row("Second folder/untitled-2")).to_have_count(1)
+    pg.once("dialog", lambda d: d.accept())
+    head("Walk folder").hover()
+    head("Walk folder").locator(".grp-dots").click()
+    pg.get_by_role("menuitem", name="Delete folder").click()
+    expect(head("Walk folder")).to_have_count(0)
+    pg.locator("#undo-notice").get_by_role("button", name="Undo", exact=True).click()
+    expect(row(f"Walk folder/{la}")).to_have_count(1)
+
+
 @step
 def a_page_opened_to_read_stays_beside_its_dialog(pg, w):
     a = new_dialog(pg, w)

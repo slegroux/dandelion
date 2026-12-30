@@ -706,7 +706,11 @@ _ICON_PATHS = {
                 '1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9'
                 'a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
-    "project": '<rect x="3" y="4" width="18" height="5" rx="1.2"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',
+    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4'
+              'a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>',
+    "chevron": '<path d="m9 6 6 6-6 6"/>',
+    "newfolder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4'
+                 'a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/><path d="M12 10v6M9 13h6"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
     "send": '<path d="M12 19V5M5 12l7-7 7 7"/>',
     "sparkle": '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>',
@@ -759,15 +763,15 @@ def _dialog_tree(names):
     return root
 
 
-def _dialog_leaf(label, full, active):
-    """A dialog row: the open link + a ⋯ menu (Sync-toggle, Duplicate, Delete)."""
+def _dialog_leaf(label, full, active, where=""):
+    """A dialog row: the open link (with its folder's name, `where`, if given) + a ⋯ menu."""
     backend = STATE["backend"]
     private = bool(getattr(backend, "is_private", lambda _d: False)(full))
     # Only meaningful when the store is on disk (has an is_private that can be True/
     # False and a store to move between); hidden for ephemeral/live backends.
     sync_item = None
     if hasattr(backend, "set_private") and getattr(backend, "_store_key", None):
-        priv_label = "☁  Sync this dialog" if private else "🔒  Keep local only"
+        priv_label = "Sync this dialog" if private else "Keep local only"
         priv_title = ("Currently local-only — click to keep it with the "
                       "other dialogs in the data folder" if private
                       else "Kept in the data folder — click to keep it on this machine only "
@@ -777,21 +781,25 @@ def _dialog_leaf(label, full, active):
                                 title=priv_title),
                          method="post", action="/dialog/private", style="margin:0")
     return Div(
-        A(label, href=f"/open?dialog={quote(full)}",
-          cls=f"conv{' active' if full == active else ''}"),
+        A(label, Span(where, cls="conv-in") if where else None, title=full,
+          href=f"/open?dialog={quote(full)}", cls=f"conv{' active' if full == active else ''}"),
         Span("🔒", cls="conv-priv-dot", title="Local only — not synced") if private else None,
         Details(
-            Summary("⋯", cls="conv-dots", title="Dialog actions"),
-            Div(sync_item,
+            Summary("⋯", cls="conv-dots", title="Dialog actions", aria_label=f"Actions for {label}"),
+            Div(Button("Rename", type="button", cls="conv-rename", **{"data-dialog": full}),
+                Button("Move to folder…", type="button", cls="conv-move", **{"data-dialog": full}),
+                Button("Select several", type="button", cls="conv-select", **{"data-dialog": full},
+                       title="Then click the others to move or delete them together"),
+                Hr(),
                 Form(Input(type="hidden", name="dialog", value=full),
-                     Button("⧉  Duplicate", type="submit", cls="conv-dup",
+                     Button("Duplicate", type="submit", cls="conv-dup",
                             title="Copy all cells into a new '<name> copy' dialog"),
                      method="post", action="/dialog/duplicate", style="margin:0"),
-                A("⬇  Export .ipynb", href=f"/dialog/export/ipynb?dialog={quote(full)}",
+                A("Export .ipynb", href=f"/dialog/export/ipynb?dialog={quote(full)}",
                   cls="conv-dup", title="Download this dialog as a Jupyter notebook"),
-                Button("✎  Rename", type="button", cls="conv-rename", **{"data-dialog": full}),
-                Button("↳  Move to…", type="button", cls="conv-move", **{"data-dialog": full}),
-                Button("🗑  Delete", type="button", cls="conv-del", **{"data-dialog": full}),
+                sync_item,
+                Hr(),
+                Button("Delete", type="button", cls="conv-del", **{"data-dialog": full}),
                 cls="conv-menu"),
             cls="conv-actions"),
         cls="conv-row", **{"data-dialog": full, "data-leaf": label})
@@ -816,9 +824,11 @@ def _render_dialog_nodes(node, active, path="", layout=None):
         sub = f"{path}/{seg}" if path else seg
         out.append(
             Details(
-                Summary(_icon("project", 15), Span(seg, cls="folder-name"),
-                        Button("⋯", type="button", cls="grp-dots", title="Group actions",
-                               aria_label=f"Actions for group {seg}",
+                Summary(_icon("chevron", 12), _icon("folder", 15), Span(seg, cls="folder-name", title=sub),
+                        Button(_icon("plus", 14), type="button", cls="grp-add",
+                               title="New dialog in this folder", aria_label=f"New dialog in {seg}"),
+                        Button("⋯", type="button", cls="grp-dots", title="Folder actions",
+                               aria_label=f"Actions for folder {seg}",
                                **{"data-group": sub, "aria-haspopup": "menu", "aria-expanded": "false"}),
                         cls="folder-label"),
                 Div(*_render_dialog_nodes(node["folders"][seg], active, sub, layout),
@@ -841,7 +851,7 @@ def _group_paths(names) -> list[str]:
     return sorted(out, key=str.lower)
 
 
-# Shift/⌘-click to multi-select dialog rows, then bulk-delete. Plain click still
+# Shift/⌘-click to multi-select dialog rows, then move or delete them. Plain click still
 # opens a dialog (and the full-page nav resets the ephemeral selection).
 SIDEBAR_JS = _static_text("js/sidebar.js")
 
@@ -852,16 +862,20 @@ def Sidebar():
     tree = _dialog_tree(names)
     sel_bar = Div(
         Span("0 selected", id="selCount", cls="sel-count"),
-        Button("🗑 Delete", type="button", cls="sel-del", onclick="window.__deleteDialogSel()"),
-        Button("Clear", type="button", cls="sel-clear", onclick="window.__clearDialogSel()"),
+        Button("Move…", type="button", cls="sel-move", title="Move to a folder"),
+        Button("Delete", type="button", cls="sel-del", onclick="window.__deleteDialogSel()"),
+        Button("✕", type="button", cls="sel-clear", title="Clear the selection (Esc)",
+               aria_label="Clear the selection", onclick="window.__clearDialogSel()"),
         id="selBar", cls="sel-bar", style="display:none")
     # A small "Recent" section on top of the (alphabetical) tree: the most
-    # recently created/touched dialogs first, so active work stays one click away.
-    # list_dialogs() is in store order (newest appended last) → reverse it.
-    recent = list(reversed(names))[:5]
+    # dialogs changed last, so active work stays one click away. A tie (a backend that
+    # saves nothing) goes to the newest: list_dialogs() is in store order.
+    changed = getattr(backend, "last_changed", lambda _d: 0)
+    recent = sorted(reversed(names), key=changed, reverse=True)[:5]
     recent_section = (
         [Div("Recent", cls="seclabel"),
-         *[_dialog_leaf(r.rsplit("/", 1)[-1], r, cur("dialog")) for r in recent]]
+         *[_dialog_leaf(r.rsplit("/", 1)[-1], r, cur("dialog"),
+                        where="/".join(r.split("/")[-2:-1])) for r in recent]]
         if len(names) > 1 else [])
     return Div(
         A(_icon("plus", 16), "New dialog", href="/new", cls="newbtn"),
@@ -870,9 +884,9 @@ def Sidebar():
                     autocomplete="off", oninput="window.__filterDialogs(this.value)"),
               cls="side-filter") if len(names) > 6 else None,
         Div(*recent_section, cls="recent"),
-        Div(Span("Dialogs", title="Shift/⌘-click to select several, then Delete"),
-            Button(_icon("plus", 14), type="button", cls="grp-new", title="New group",
-                   aria_label="New group"),
+        Div(Span("Dialogs", title="Shift/⌘-click to select several, then move or delete them"),
+            Button(_icon("newfolder", 17), type="button", cls="grp-new", title="New folder",
+                   aria_label="New folder"),
             cls="seclabel seclabel-row"),
         sel_bar,
         Div(*_render_dialog_nodes(tree, cur("dialog")), cls="tree-root", **{"data-parent": ""}),
@@ -3544,19 +3558,25 @@ def _rename_group(old: str, new: str) -> None:
     failure the dialogs already moved are moved back. Raises ValueError."""
     new = _clean_path(new)
     if not (old or "").strip() or not new:
-        raise ValueError("A group name can't be empty or contain empty parts.")
+        raise ValueError("A folder name can't be empty or contain empty parts.")
     if new == old:
         return
     if new.startswith(old + "/"):
-        raise ValueError("A group can't be moved inside itself.")
+        raise ValueError("A folder can't be moved inside itself.")
     members = _group_members(old)
     if not members:
-        raise ValueError(f"No group named '{old}'.")
-    pairs = [(d, new + d[len(old):]) for d in members]
-    taken = set(STATE["backend"].list_dialogs()) - set(members)
-    clash = [t for _, t in pairs if t in taken]
-    if clash:
-        raise ValueError(f"'{clash[0]}' already exists.")
+        raise ValueError(f"No folder named '{old}'.")
+    _rename_all([(d, new + d[len(old):]) for d in members])
+    groupslib.rename_group(old, new)
+
+
+def _rename_all(pairs: list[tuple[str, str]]) -> None:
+    """Rename dialogs (old, new), all or nothing. Raises ValueError on a name clash."""
+    seen = set(STATE["backend"].list_dialogs()) - {a for a, _ in pairs}
+    for _, new in pairs:
+        if new in seen:
+            raise ValueError(f"'{new}' already exists.")
+        seen.add(new)                           # two of them may want the same name
     done = []
     try:
         for a, b in pairs:
@@ -3569,7 +3589,6 @@ def _rename_group(old: str, new: str) -> None:
             except Exception as e:  # noqa: BLE001 — keep undoing the rest
                 _dbg(f"rollback {b!r} -> {a!r} failed: {e}")
         raise
-    groupslib.rename_group(old, new)
 
 
 def _ok(**kw):
@@ -3598,19 +3617,24 @@ def sidebar_rename_dialog(old: str, new: str):
 
 
 @rt("/dialog/move", methods=["post"])
-def sidebar_move_dialog(dialog: str, group: str = ""):
-    leaf = dialog.rsplit("/", 1)[-1]
+def sidebar_move_dialog(dialog: str = "", group: str = "", names: str = ""):
+    """Move `dialog`, or every dialog in `names` (a JSON list), all or nothing."""
+    try:
+        moving = list(dict.fromkeys(json.loads(names))) if names else [dialog]
+    except (ValueError, TypeError):
+        moving = []
+    if not moving or not all(isinstance(d, str) and d.rsplit("/", 1)[-1].strip() for d in moving):
+        return _err("That dialog name isn't valid.")
     grp = _clean_path(group) if (group or "").strip() else ""
     if grp is None:
-        return _err("That group name isn't valid.")
-    target = f"{grp}/{leaf}" if grp else leaf
-    if not leaf.strip():
-        return _err("That dialog name isn't valid.")
+        return _err("That folder name isn't valid.")
+    to = {d: "/".join(filter(None, (grp, d.rsplit("/", 1)[-1]))) for d in moving}
+    pairs = [(a, b) for a, b in to.items() if a != b]
     try:
-        if target != dialog:
-            _rename_one(dialog, target)
-            groupslib.rename_dialog(dialog, target)
-        return _ok(name=target)
+        _rename_all(pairs)
+        for a, b in pairs:
+            groupslib.rename_dialog(a, b)
+        return _ok(name=to[moving[0]])
     except ValueError as e:
         return _err(e)
 
@@ -3630,7 +3654,7 @@ def sidebar_new_group(name: str):
     dialog, `<group>/untitled`, which opens."""
     grp = _clean_path(name)
     if not grp:
-        return _err("A group name can't be empty.")
+        return _err("A folder name can't be empty.")
     backend = STATE["backend"]
     dialog = _unique_dialog(backend, f"{grp}/untitled")
     backend.messages(dialog)                    # touch -> create (as /new does)
