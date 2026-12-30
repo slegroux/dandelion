@@ -30,7 +30,7 @@ from fasthtml.common import *
 from starlette.datastructures import UploadFile
 
 from .targets import (get_target, list_targets, list_models, target_label,
-                      effective_default_model)
+                      effective_default_model, save_default_model)
 from .client import (connect, save_failure, build_context, collect_images, count_image_outputs,
                      est_tokens, _InMemoryBackend, MockBackend, HttpKernelBackend, KernelBusy)
 from .claude_cli import (stream as stream_claude, call as call_claude,
@@ -2443,7 +2443,9 @@ def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
     modelslib.refresh(max_age=_AUTH_TTL)        # you may have just signed in or out
     cst, xst = _auth_probes()
     modelslib.wait(5)
-    models = _model_choices()
+    models, default = _model_choices(), effective_default_model()
+    if all(m["id"] != default for m in models):
+        models.append({"id": default, "label": _model_label(default)})
     label_of = {m["id"]: m["label"] for m in list_models()}
     plan = (cst["plan"] or "").capitalize()
     token = cst["method"] == "oauth_token"      # `claude setup-token`: billed to the plan too
@@ -2486,7 +2488,7 @@ def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
 
     rows = []
     for s in secrets_store.status():
-        is_default = s["model"] == STATE["model"]
+        is_default = s["model"] == default
         status_txt = (
             (f"✓ set ({s['masked']})" + (" — from env" if s["from_env"] else ""))
             if s["set"] else "not set"
@@ -2506,7 +2508,7 @@ def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
         ))
 
     def _opts(pred):
-        return [Option(m["label"], value=m["id"], selected=(m["id"] == STATE["model"]))
+        return [Option(m["label"], value=m["id"], selected=(m["id"] == default))
                 for m in models if pred(m["id"])]
 
     groups = [Optgroup(*opts, label=lbl) for lbl, opts in (
@@ -2533,6 +2535,8 @@ def SettingsPage(saved=False, data_msg=None, backup_msg=None, backup_folder=""):
                     Div("Default model", cls="settings-h"),
                     Div(Select(*groups, name="default_model", id="default_model",
                                aria_label="Default model", cls="keyinput"),
+                        Div("What the picker starts on when Dandelion starts. Changing the model "
+                            "under the text box lasts until then.", cls="muted small"),
                         cls="prov-card"),
                     Div("API keys", Span(" · billed per token", cls="muted"), cls="settings-h"),
                     Div("Only needed for the models listed on each card. Keys are stored "
@@ -3325,7 +3329,8 @@ def settings_post(ANTHROPIC_API_KEY: str = "", ZHIPU_API_KEY: str = "",
         if val:                              # blank = keep current (don't clear)
             secrets_store.save(env, val)
             modelslib.refresh(max_age=0)     # a new key: other models
-    if default_model:
+    if default_model and default_model != effective_default_model():
+        save_default_model(default_model)    # and use it now; else the picker stays as it is
         STATE["model"] = default_model
     if not (datadir.store_refusal() or save_failure()):    # it would drop what isn't saved yet
         use_target(STATE["target_name"])     # reconnect so new key takes effect

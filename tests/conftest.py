@@ -11,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # tests have no sync to wait for (read at import, so set before dandelion loads).
 os.environ.setdefault("DANDELION_STORE_RETRY_S", "0")
 os.environ.setdefault("DANDELION_LEASE_RETRY_S", "0")
+# Read when dandelion.app is imported, maybe before any fixture runs: not your own choice.
+os.environ["DANDELION_SETTINGS"] = os.devnull
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +28,7 @@ def _isolated_user_data(tmp_path, monkeypatch):
     monkeypatch.setenv("DANDELION_PAPERS", str(tmp_path / "papers"))
     monkeypatch.setenv("DANDELION_SECRETS", str(tmp_path / "secrets.json"))
     monkeypatch.setenv("DANDELION_TOOLS", str(tmp_path / "tools.json"))
+    monkeypatch.setenv("DANDELION_SETTINGS", str(tmp_path / "settings.json"))
     from dandelion import datadir
     datadir.unfreeze_root()                      # serve freezes the root; tests look it up afresh
     app = sys.modules.get("dandelion.app")

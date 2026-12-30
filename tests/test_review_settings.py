@@ -234,10 +234,15 @@ def test_settings_post_round_trip_saves_default_model(monkeypatch):
     client = TestClient(app.app)
     html = client.get("/settings").text
     assert 'name="default_model"' in html and "Default model" in html
-    target = next(m["id"] for m in app.list_models() if m["id"] != app.STATE["model"])
+    target = "claude-opus-medium"
     r = client.post("/settings", data={"default_model": target})
     assert r.status_code == 200 and "Saved" in r.text
     assert app.STATE["model"] == target
+    from dandelion import targets
+    assert targets.effective_default_model() == target               # a restart starts on it
+    app.STATE["model"] = "claude-haiku-low"                           # picked for now, in the composer
+    r = client.post("/settings", data={"default_model": target})     # saving something else
+    assert targets.default_model() == target and app.STATE["model"] == "claude-haiku-low"
     assert f'value="{target}" selected' in r.text or f'selected value="{target}"' in r.text
 
 

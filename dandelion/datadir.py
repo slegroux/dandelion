@@ -15,6 +15,7 @@ All user data is local to the machine and never part of the git repo:
         blog/                            the Quarto blog project
         papers/                          reading library (DANDELION_PAPERS)
         tools.json, secrets.json         Ask-AI tool policy, API keys
+        settings.json                    choices made in Settings (default model)
                                          (these two always stay in ~/.config/dandelion)
 
 A data folder other than ~/.config/dandelion must hold a `.dandelion-store` marker,
@@ -557,7 +558,9 @@ def _config_files(write: bool = False) -> dict[str, Path]:
     `write` gives where it is saved, not a legacy copy it may still be read from."""
     from .secrets_store import secrets_path
     from .tools_config import tools_path
-    return {"config/tools.json": tools_path(write), "config/secrets.json": secrets_path(write)}
+    from .targets import settings_path
+    return {"config/tools.json": tools_path(write), "config/secrets.json": secrets_path(write),
+            "config/settings.json": settings_path()}
 
 
 def _same(a: Path, b: Path) -> bool:

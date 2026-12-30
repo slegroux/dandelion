@@ -24,6 +24,7 @@ default: local
 # follow the newest version your `claude` knows (`claude update`). The "Claude API" ones
 # name a version, set in dandelion/models.py (API_MODELS; ANTHROPIC_MODEL overrides the
 # Sonnet one).
+# The one chosen in Settings → Default model (~/.config/dandelion/settings.json) wins.
 default_model: codex-default-high    # Codex via local CLI, on the model Codex recommends
 models:
   - id: codex-default-high   # no version named, so it survives model retirements

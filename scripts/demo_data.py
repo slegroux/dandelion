@@ -14,7 +14,7 @@ without a data/ folder: `serve` moves an old <repo>/data into DANDELION_DATA.
 Then run the UI with:
 
     DANDELION_DATA=<dir>/data DANDELION_PAPERS=<dir>/papers DANDELION_SECRETS=<dir>/secrets.json \
-    DANDELION_TOOLS=<dir>/tools.json DANDELION_CONFIG=<dir>/targets.yaml \
+    DANDELION_TOOLS=<dir>/tools.json DANDELION_SETTINGS=<dir>/settings.json DANDELION_CONFIG=<dir>/targets.yaml \
     DANDELION_TARGET=kernel DANDELION_PORT=8100 uv run python -m dandelion.cli serve
 """
 from __future__ import annotations

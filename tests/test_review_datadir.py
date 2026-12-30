@@ -30,6 +30,7 @@ def _env(monkeypatch, root):
     monkeypatch.setenv("DANDELION_PAPERS", str(root / "papers"))
     monkeypatch.setenv("DANDELION_SECRETS", str(root / "secrets.json"))
     monkeypatch.setenv("DANDELION_TOOLS", str(root / "tools.json"))
+    monkeypatch.setenv("DANDELION_SETTINGS", str(root / "settings.json"))
 
 
 def test_default_root_is_home_config(tmp_path, monkeypatch):
@@ -119,12 +120,13 @@ def test_backup_restore_roundtrip_to_new_install(tmp_path, monkeypatch):
     _seed(a)
     (a / "secrets.json").write_text('{"ANTHROPIC_API_KEY": "sk"}')
     (a / "tools.json").write_text('{"allow": []}')
+    (a / "settings.json").write_text('{"default_model": "glm"}')
     _env(monkeypatch, a)
     arc, n = datadir.backup(tmp_path / "b.tar.gz")
     assert oct(arc.stat().st_mode & 0o777) == "0o600"
     names = tarfile.open(arc).getnames()
     assert "data/dialogs-kernel.json" in names
-    assert "config/tools.json" in names
+    assert "config/tools.json" in names and "config/settings.json" in names
     assert not any("secrets" in x for x in names)                # keys opt-in only
     assert not any(x.endswith(".bak") for x in names)
     assert not any(x == "data/tools.json" for x in names)        # not archived twice
@@ -135,6 +137,7 @@ def test_backup_restore_roundtrip_to_new_install(tmp_path, monkeypatch):
     assert not skipped
     assert (b / "dialogs-kernel.json").read_text() == '{"d": []}'
     assert (b / "tools.json").read_text() == '{"allow": []}'
+    assert (b / "settings.json").read_text() == '{"default_model": "glm"}'
     assert (b / "papers" / "assets" / "k1" / "f.jpeg").is_file()
     assert paperlib.cache_path(b / "papers" / "uploads" / "abc.pdf").read_text() == "# conv"
     assert not (b / "secrets.json").exists()
