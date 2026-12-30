@@ -1286,6 +1286,15 @@ class _InMemoryBackend:
     def list_dialogs(self) -> list[str]:
         return list(self._dialogs)
 
+    def last_changed(self, dialog: str) -> float:
+        """When the dialog's file was last written, which is only when it changed; "now"
+        for one that isn't on disk (just made, or a backend that saves nothing)."""
+        if key := getattr(self, "_store_key", None):
+            for local in (False, True):
+                with contextlib.suppress(OSError):
+                    return _dialog_file(_dir_path(key, local), dialog).stat().st_mtime
+        return float("inf")
+
     def messages(self, dialog: str) -> list[Msg]:
         return self._dialogs.setdefault(dialog, [])
 

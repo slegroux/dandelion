@@ -17,7 +17,7 @@
 
 (function(){
   if(window.__sidebarSel) return; window.__sidebarSel = true;
-  var sel = new Set(), anchor = null;
+  var sel = new Set(), anchor = null, picking = false;   // picking: a plain click selects too
   function links(){ return Array.prototype.slice.call(
     document.querySelectorAll('.side .conv-row a.conv')); }
   // rows the user can actually see (the filter hides the rest): a range select
@@ -26,21 +26,30 @@
   function nameOf(a){ return decodeURIComponent(
     (a.getAttribute('href') || '').replace('/open?dialog=', '')); }
   function paint(){
+    if(!sel.size) picking = false;
     links().forEach(function(a){ a.closest('.conv-row').classList.toggle('sel', sel.has(nameOf(a))); });
     var bar = document.getElementById('selBar');
     if(bar){ bar.style.display = sel.size ? 'flex' : 'none';
              var c = document.getElementById('selCount');
              if(c) c.textContent = sel.size + ' selected'; }
   }
-  function deleteDialogs(targets){
+  function deleteDialogs(targets, what){
     if(!targets.length) return;
-    if(!confirm('Delete ' + targets.length + ' dialog(s) and all their cells? You can undo this for 10 minutes.')) return;
+    what = what || (targets.length === 1 ? '“' + targets[0].split('/').pop() + '”' : targets.length + ' dialogs');
+    if(!confirm('Delete ' + what + '? You can undo this for 10 minutes.')) return;
     var f = document.createElement('form'); f.method = 'POST'; f.action = '/dialog/delete-bulk';
     var i = document.createElement('input'); i.type = 'hidden'; i.name = 'names';
     i.value = JSON.stringify(targets);
     f.appendChild(i); document.body.appendChild(f); f.submit();
   }
+  window.__dialogSel = function(){ return Array.from(sel); };
   window.__clearDialogSel = function(){ sel.clear(); anchor = null; paint(); };
+  window.__deleteDialogs = deleteDialogs;
+  window.__startDialogSel = function(name){ picking = true; sel.add(name); anchor = name; paint(); };
+  document.addEventListener('keydown', function(e){
+    if(e.key !== 'Escape' || !sel.size || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    if(!document.querySelector('#grpMenu, .conv-actions[open]')) window.__clearDialogSel();
+  });
   window.__deleteDialogSel = function(){ deleteDialogs(Array.from(sel)); };
   document.addEventListener('click', function(e){
     // a row's ⋯ Delete: delete the whole selection if this row is part of it,
@@ -53,7 +62,7 @@
       return;
     }
     var a = e.target.closest && e.target.closest('.side .conv-row a.conv');
-    if(!a || !(e.shiftKey || e.metaKey || e.ctrlKey)) return;   // plain click navigates
+    if(!a || !(picking || e.shiftKey || e.metaKey || e.ctrlKey)) return;   // plain click navigates
     e.preventDefault();
     var names = visibleLinks().map(nameOf), nm = nameOf(a), i = names.indexOf(nm);
     var ai = anchor === null ? -1 : names.indexOf(anchor);
@@ -115,8 +124,9 @@ window.__filterDialogs = function(q){
   });
 })();
 
-// Sidebar editing, Claude-projects style: rename dialogs and groups in place,
-// create a group, move a dialog to another group, drag to re-order. A group is
+// Sidebar editing, Claude-projects style: rename dialogs and folders in place,
+// create a folder, move dialogs to another folder, drag to re-order. A folder (a
+// "group" in the code) is
 // its dialogs' name prefix; the order and collapsed state live in groups.json.
 (function(){
   if(window.__sidebarEdit) return; window.__sidebarEdit = true;
@@ -150,7 +160,6 @@ window.__filterDialogs = function(q){
     var r = anchor.getBoundingClientRect();
     var inp = document.createElement('input');
     inp.type = 'text'; inp.className = 'side-edit'; inp.value = value; inp.spellcheck = false;
-    if(opts.list) inp.setAttribute('list', opts.list);
     if(opts.placeholder) inp.placeholder = opts.placeholder;
     inp.setAttribute('aria-label', opts.label || 'Name');
     function place(){
@@ -165,7 +174,7 @@ window.__filterDialogs = function(q){
       if(over) return; over = true;
       side.removeEventListener('scroll', place);
       var v = inp.value.trim(); inp.remove();
-      if(ok && v !== value && (v || opts.allowEmpty)) commit(v);
+      if(ok && v && v !== value) commit(v);
     }
     inp.addEventListener('keydown', function(e){
       e.stopPropagation();
@@ -185,21 +194,82 @@ window.__filterDialogs = function(q){
     }, {label: 'Dialog name'});
   }
   function moveDialog(row){
-    var full = row.dataset.dialog;
-    edit(row, parentOf(full), function(v){
-      post('/dialog/move', {dialog: full, group: v}).then(done);
-    }, {list: 'groupList', placeholder: 'Group (empty: top level)', allowEmpty: true, label: 'Move to group'});
+    moveDialogs(row, withSelection(row.dataset.dialog));
+  }
+  // `name`, or the whole selection if it is part of it (as Delete does)
+  function withSelection(name){
+    var sel = window.__dialogSel(); return sel.indexOf(name) < 0 ? [name] : sel; }
+  function moveTo(names, folder){ return post('/dialog/move', {names: JSON.stringify(names), group: folder}); }
+  function moveDialogs(anchor, names){
+    if(!names.length) return;
+    var from = parentOf(names[0]), same = names.every(function(n){ return parentOf(n) === from; });
+    pickFolder(anchor, function(f){ return !(same && f === from); },
+      function(f){ moveTo(names, f).then(done); });
+  }
+  function moveFolder(path, to){
+    return post('/group/rename', {old: path, new: under(to, path.split('/').pop())}); }
+  function within(f, path){ return f === path || f.indexOf(path + '/') === 0; }
+  // Below `r`, or above it when there is no room; always inside the window.
+  function placeMenu(m, r){
+    var w = m.offsetWidth, h = m.offsetHeight, top = r.bottom + 4;
+    if(top + h > innerHeight - 8) top = Math.max(8, Math.min(r.top - h - 4, innerHeight - h - 8));
+    m.style.top = top + 'px'; m.style.right = 'auto';
+    m.style.left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8)) + 'px';
+  }
+  // Choose a folder: type to narrow the list, or to name a new one. `ok(path)` says
+  // which can be chosen ('' = the top level).
+  function pickFolder(anchor, ok, commit){
+    closeMenus();
+    var box = document.createElement('div'); box.className = 'folder-pick';
+    box.setAttribute('role', 'dialog'); box.setAttribute('aria-label', 'Move to folder');
+    var inp = document.createElement('input'); inp.type = 'text'; inp.spellcheck = false;
+    inp.placeholder = 'Find or create a folder'; inp.setAttribute('aria-label', 'Find or create a folder');
+    var list = document.createElement('div'); list.className = 'folder-list';
+    box.appendChild(inp); box.appendChild(list); document.body.appendChild(box);
+    var all = Array.prototype.map.call(document.querySelectorAll('#groupList option'), function(o){ return o.value; });
+    var at = -1;
+    function close(){ document.removeEventListener('mousedown', outside, true); box.remove(); }
+    function outside(e){ if(!box.contains(e.target)) close(); }
+    function mark(i){
+      var b = list.children; if(!b.length) return;
+      at = (i + b.length) % b.length;
+      Array.prototype.forEach.call(b, function(x, k){ x.classList.toggle('on', k === at); });
+      b[at].scrollIntoView({block: 'nearest'});
+    }
+    function add(text, value, cls){
+      var b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.className = cls || '';
+      b.addEventListener('click', function(e){ e.stopPropagation(); close(); commit(value); });
+      list.appendChild(b);
+    }
+    function draw(){
+      var v = inp.value.trim(), q = v.toLowerCase(); list.textContent = ''; at = -1;
+      if(!q && ok('')) add('Top level (no folder)', '', 'quiet');
+      all.filter(function(f){ return ok(f) && f.toLowerCase().indexOf(q) !== -1; })
+        .sort(function(a, b){ return (b.toLowerCase() === q) - (a.toLowerCase() === q); })
+        .forEach(function(f){ add(f, f); });
+      if(v && all.indexOf(v) < 0) add('New folder “' + v + '”', v, 'new');
+      if(q) mark(0);
+    }
+    inp.addEventListener('input', draw);
+    box.addEventListener('keydown', function(e){
+      e.stopPropagation();
+      if(e.key === 'ArrowDown' || e.key === 'ArrowUp'){ e.preventDefault(); mark(e.key === 'ArrowDown' ? at + 1 : Math.max(at, 0) - 1); inp.focus(); }
+      else if(e.key === 'Enter' && e.target === inp){ e.preventDefault(); if(list.children[at]) list.children[at].click(); }
+      else if(e.key === 'Escape'){ e.preventDefault(); close(); }
+    });
+    document.addEventListener('mousedown', outside, true);
+    draw(); placeMenu(box, anchor.getBoundingClientRect()); inp.focus();
   }
   function renameGroup(folder){
     var path = folder.dataset.path;
     edit(folder.querySelector('summary'), folder.dataset.seg, function(v){
       post('/group/rename', {old: path, new: under(parentOf(path), v)}).then(done);
-    }, {label: 'Group name'});
+    }, {label: 'Folder name'});
   }
   function newGroup(anchor, parent){
     edit(anchor, '', function(v){
       post('/group/new', {name: under(parent, v)}).then(done);
-    }, {placeholder: parent ? 'New group in ' + parent : 'New group name', label: 'New group name'});
+    }, {placeholder: parent ? 'New folder in ' + parent : 'New folder name', label: 'New folder name'});
   }
   function groupMenu(btn){
     var open = btn.getAttribute('aria-expanded') === 'true';
@@ -207,15 +277,21 @@ window.__filterDialogs = function(q){
     var folder = btn.closest('.folder'), path = folder.dataset.path;
     var m = document.createElement('div'); m.id = 'grpMenu'; m.className = 'grp-menu'; m.setAttribute('role', 'menu');
     [['New dialog here', function(){ post('/group/new', {name: path}).then(done); }],
-     ['New group inside', function(){ newGroup(folder.querySelector('summary'), path); }],
-     ['Rename group', function(){ renameGroup(folder); }]].forEach(function(it){
+     ['New folder inside', function(){ newGroup(folder.querySelector('summary'), path); }],
+     ['Rename folder', function(){ renameGroup(folder); }],
+     ['Move folder…', function(){ pickFolder(btn,
+       function(f){ return f !== parentOf(path) && !within(f, path); },
+       function(f){ moveFolder(path, f).then(done); }); }],
+     ['Delete folder', function(){
+       var all = Array.prototype.map.call(folder.querySelectorAll('.conv-row'), function(r){ return r.dataset.dialog; });
+       window.__deleteDialogs(all, 'the folder “' + folder.dataset.seg + '” and ' +
+         (all.length === 1 ? 'the dialog' : 'the ' + all.length + ' dialogs') + ' in it'); }]].forEach(function(it){
       var b = document.createElement('button'); b.type = 'button'; b.textContent = it[0]; b.setAttribute('role', 'menuitem');
+      if(it[0] === 'Delete folder') b.className = 'danger';
       b.addEventListener('click', function(e){ e.stopPropagation(); closeMenus(); it[1](); });
       m.appendChild(b);
     });
-    var r = btn.getBoundingClientRect();
-    m.style.top = (r.bottom + 4) + 'px'; m.style.left = Math.max(8, r.right - 190) + 'px';
-    document.body.appendChild(m); btn.setAttribute('aria-expanded', 'true');
+    document.body.appendChild(m); placeMenu(m, btn.getBoundingClientRect()); btn.setAttribute('aria-expanded', 'true');
     var items = Array.prototype.slice.call(m.querySelectorAll('button'));
     m.addEventListener('keydown', function(e){          // arrows move, Esc returns, Tab leaves
       var i = items.indexOf(document.activeElement);
@@ -231,11 +307,21 @@ window.__filterDialogs = function(q){
     var b;
     if((b = t.closest('.grp-dots'))){ e.preventDefault(); e.stopPropagation(); groupMenu(b); return; }
     if((b = t.closest('.grp-new'))){ e.preventDefault(); newGroup(b.closest('.seclabel'), ''); return; }
+    if((b = t.closest('.grp-add'))){ e.preventDefault(); post('/group/new', {name: b.closest('.folder').dataset.path}).then(done); return; }
+    if((b = t.closest('.conv-select'))){ e.preventDefault(); closeMenus(); window.__startDialogSel(b.dataset.dialog); return; }
+    if((b = t.closest('.sel-move'))){ e.preventDefault(); moveDialogs(b.closest('.sel-bar'), window.__dialogSel()); return; }
     if((b = t.closest('.conv-rename'))){ e.preventDefault(); renameDialog(b.closest('.conv-row')); return; }
     if((b = t.closest('.conv-move'))){ e.preventDefault(); moveDialog(b.closest('.conv-row')); return; }
     if(!t.closest('#grpMenu')) closeMenus(t);        // leave the ⋯ being clicked to its own toggle
   });
   document.addEventListener('keydown', function(e){ if(e.key === 'Escape') closeMenus(); });
+  // A dialog's ⋯ menu floats over the list: inside it, the list's edge cut it off.
+  side.addEventListener('toggle', function(e){
+    var d = e.target;
+    if(d.open && d.classList.contains('conv-actions'))
+      placeMenu(d.querySelector('.conv-menu'), d.querySelector('summary').getBoundingClientRect());
+  }, true);
+  side.addEventListener('scroll', function(){ closeMenus(); }, {passive: true});
   // Remember collapsed groups (not while the filter has opened everything).
   // Browsers fire 'toggle' for every open <details> as the page renders, so only
   // a change from the last saved state is sent.
@@ -249,15 +335,15 @@ window.__filterDialogs = function(q){
     f.dataset.savedOpen = now;
     post('/group/collapse', {path: f.dataset.path, collapsed: f.open ? 0 : 1});
   }, true);
-  // Drag to re-order. Dialogs can also be dropped into another group (a move);
-  // groups re-order within their parent only.
+  // Drag to re-order. Dialogs can also be dropped into another folder (a move); a
+  // folder moves by being dropped onto another's header.
   if(!window.Sortable) return;
   function keys(el){
     return Array.prototype.filter.call(el.children, function(c){
       return c.classList.contains('conv-row') || c.classList.contains('folder'); })
       .map(function(c){ return c.classList.contains('folder') ? 'f:' + c.dataset.seg : 'd:' + c.dataset.leaf; });
   }
-  // Dropping a dialog ONTO a group's header moves it into that group (as in
+  // Dropping a dialog or a folder ONTO a folder's header moves it into that folder (as in
   // Claude's projects), open or collapsed. Hovering a collapsed group's header
   // for a moment springs it open (for this view only) so it can be placed inside.
   var dragRow = null, dropInto = null, spring = null;
@@ -271,7 +357,9 @@ window.__filterDialogs = function(q){
     var el = document.elementFromPoint(p.clientX, p.clientY);
     var head = el && el.closest && el.closest('.tree-root summary.folder-label');
     var folder = head && head.parentElement;
-    if(folder && folder.dataset.path === parentOf(dragRow.dataset.dialog)) head = null;  // already there
+    var p0 = dragRow.dataset.dialog || dragRow.dataset.path;
+    if(folder && (folder.dataset.path === parentOf(p0)                       // already there
+                  || dragRow.dataset.path && within(folder.dataset.path, p0))) head = null;   // or itself
     if(head === dropInto) return;
     clearDropInto();
     if(!head) return;
@@ -290,19 +378,20 @@ window.__filterDialogs = function(q){
       forceFallback: true, fallbackTolerance: 4,     // mouse-driven drag: reliable in nested lists and on touch
       fallbackOnBody: true, swapThreshold: 0.6, emptyInsertThreshold: 8,
       ghostClass: 'drag-ghost', chosenClass: 'drag-chosen',
-      filter: 'input, .conv-actions, .grp-dots', preventOnFilter: false,
-      onStart: function(evt){ dragRow = evt.item.classList.contains('conv-row') ? evt.item : null; },
+      filter: 'input, .conv-actions, .grp-dots, .grp-add', preventOnFilter: false,
+      onStart: function(evt){ dragRow = evt.item; },
       onMove: function(){ return !dropInto; },  // over a header: keep the list still
       onEnd: function(evt){
         var item = evt.item, to = evt.to, from = evt.from;
         var target = dropInto && dropInto.parentElement.dataset.path;
         dragRow = null; clearDropInto();
-        if(target !== undefined && target !== null && item.classList.contains('conv-row')){
+        if(target !== undefined && target !== null){
           // the mouse-up lands on the header as a click: don't let it toggle the group
           document.addEventListener('click', function swallow(e){
             if(e.target.closest && e.target.closest('summary')){ e.preventDefault(); e.stopPropagation(); }
           }, {capture: true, once: true});
-          post('/dialog/move', {dialog: item.dataset.dialog, group: target}).then(function(r){
+          (item.dataset.path ? moveFolder(item.dataset.path, target)
+            : moveTo(withSelection(item.dataset.dialog), target)).then(function(r){
             if(!r || !r.ok){ done(r); location.reload(); return; } done(r); });
           return;
         }
@@ -310,7 +399,7 @@ window.__filterDialogs = function(q){
         function saveOrder(){ return post('/sidebar/order', {parent: to.dataset.parent, keys: JSON.stringify(keys(to))}); }
         if(to !== from && item.classList.contains('conv-row')){
           // move first; record the new place only if the move succeeded
-          post('/dialog/move', {dialog: item.dataset.dialog, group: to.dataset.parent}).then(function(r){
+          moveTo(withSelection(item.dataset.dialog), to.dataset.parent).then(function(r){
             if(!r || !r.ok){ done(r); location.reload(); return; }
             saveOrder().then(function(){ done(r); });
           });
