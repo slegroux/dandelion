@@ -387,7 +387,8 @@ Every message is a live cell, like a notebook:
   `untitled`. It happens once, and never to a name you gave. To change it, edit the title at
   the top, or choose **Rename** in its **⋯** menu.
 - **Recent** lists the five dialogs changed last.
-- **Deleting a dialog** (its **⋯** menu in the sidebar) can be undone: **Undo** stays at
+- **Deleting a dialog** (its **⋯** menu in the sidebar, or `Cmd`/`Ctrl`+`Backspace` for the
+  highlighted one, or for all those selected) asks first and can be undone: **Undo** stays at
   the top of the page for 10 minutes, or until Dandelion restarts.
 
 Edits and runs swap only the conversation (via htmx), so re-running a cell never
@@ -440,6 +441,7 @@ The notebook has a **command mode** and an **edit mode**, like Jupyter:
 | `dd` | delete the selected cell |
 | `z` | undo the last delete |
 | `Cmd`/`Ctrl`/`Shift`+`Enter` | run the cell |
+| `Cmd`/`Ctrl`+`Backspace` | delete the dialog(s) highlighted in the sidebar, when no cell is selected and you aren't typing |
 
 The **selected** cell shows a green bar on its left. Command-mode keys only fire
 when no editor or input is focused, so they never interrupt typing. Each cell's

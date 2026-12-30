@@ -51,6 +51,33 @@
     if(!document.querySelector('#grpMenu, .conv-actions[open]')) window.__clearDialogSel();
   });
   window.__deleteDialogSel = function(){ deleteDialogs(Array.from(sel)); };
+  // ⌘⌫ (Ctrl+⌫) deletes what is highlighted in the list: the selection, else the row
+  // reached with Tab, else the open dialog. In a text box it erases text, as everywhere.
+  // The message box has the focus when a page opens, so while it's empty the key counts
+  // too, except right after typing (a second ⌘⌫ to clear the text).
+  var typed = 0;
+  document.addEventListener('keydown', function(e){
+    var t = e.target, box = t.closest && t.closest('.composer');
+    var quiet = Date.now() - typed > 2000;
+    if(box && !/^(Meta|Control|Shift|Alt)$/.test(e.key)) typed = Date.now();
+    if(e.key !== 'Backspace' || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.repeat) return;
+    if(window.__inEditor(t)){
+      var cm = window.composerCM, ta = document.getElementById('composerInput');
+      if(!box || !quiet || t.tagName === 'SELECT' || (cm ? cm.getValue() : ta.value)) return;
+    }
+    var list = Array.from(sel);
+    if(!list.length){
+      var inSide = t.closest && t.closest('.side');
+      if(!inSide && document.querySelector('#stream .row.selected')) return;   // a cell is highlighted
+      var row = inSide && t.matches(':focus-visible') && t.closest('.conv-row');
+      var open = document.getElementById('stream').getAttribute('data-dialog');
+      var name = row ? row.dataset.dialog : open;
+      if(!visibleLinks().some(function(a){ return nameOf(a) === name; })) return;
+      list = [name];
+    }
+    e.preventDefault(); typed = 0;
+    deleteDialogs(list);
+  }, true);
   document.addEventListener('click', function(e){
     // a row's ⋯ Delete: delete the whole selection if this row is part of it,
     // otherwise just this one.
