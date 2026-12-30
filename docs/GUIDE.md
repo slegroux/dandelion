@@ -290,6 +290,11 @@ keys for the direct SDK providers — Anthropic (Claude) and Zhipu (GLM). Keys a
 `~/.config/dandelion/secrets.json` (chmod 600, gitignored); an environment
 variable of the same name always overrides the file.
 
+To choose the model Dandelion starts on, set **Settings → Default model**. It is kept in
+`~/.config/dandelion/settings.json` on this computer, wins over `default_model` in
+`targets.yaml`, and is included in backups. The picker under the text box changes the model
+until the next restart.
+
 The picker follows your accounts. Dandelion asks each provider which models your
 sign-in or key can use (it sends no prompt, so this uses none of your plan), lists those
 with their current version, and leaves out the ones you can't use. A new model shows up by

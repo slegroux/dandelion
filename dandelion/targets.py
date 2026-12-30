@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,7 +88,37 @@ def list_models(path: str | os.PathLike | None = None) -> list[dict]:
     return models
 
 
+def settings_path() -> Path:
+    """Your own choices on this computer: $DANDELION_SETTINGS or ~/.config/dandelion/settings.json."""
+    env = os.environ.get("DANDELION_SETTINGS")
+    if env:
+        return Path(env).expanduser()
+    from .datadir import config_dir
+    return config_dir() / "settings.json"
+
+
+def _settings() -> dict:
+    try:
+        v = json.loads(settings_path().read_text(encoding="utf-8"))
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_default_model(mid: str) -> None:
+    """Keep the default chosen in Settings, over the one in targets.yaml."""
+    p = settings_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp")
+    tmp.write_text(json.dumps({**_settings(), "default_model": mid}, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
 def default_model(path: str | os.PathLike | None = None) -> str:
+    """The one chosen in Settings, else targets.yaml's (always that for an explicit `path`)."""
+    mine = None if path else _settings().get("default_model")
+    if isinstance(mine, str) and mine:
+        return mine
     cfg = load_config(path)
     return cfg.get("default_model") or list_models(path)[0]["id"]
 

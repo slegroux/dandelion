@@ -91,6 +91,7 @@ class Servers:
             "HOME": str(tmp / "home"), "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
             "DANDELION_DATA": str(tmp / "data"), "DANDELION_PAPERS": str(tmp / "papers"),
             "DANDELION_SECRETS": str(tmp / "secrets.json"), "DANDELION_TOOLS": str(tmp / "tools.json"),
+            "DANDELION_SETTINGS": str(tmp / "settings.json"),
             "DANDELION_CONFIG": str(tmp / "targets.yaml"), "DANDELION_TARGET": "kernel",
             "DANDELION_PORT": str(self.port), "DANDELION_NBDEV_SCAFFOLD": "0",
             "MPLCONFIGDIR": str(tmp / "mpl")}
@@ -493,8 +494,17 @@ def settings_and_libraries(pg, w):
     expect(pg.get_by_text("Claude subscription")).to_be_visible()
     labels = pg.locator("select[name=default_model] option").all_text_contents()
     assert "Claude · Haiku 9 high" in labels and not any("Fable" in t for t in labels), labels  # what the account has
+    pg.locator("#default_model").select_option("claude-opus-medium")
     pg.get_by_role("button", name=re.compile("^Save")).first.click()
     expect(pg.locator(".saved").first).to_be_visible()
+    w.stop("ui")                                    # the default outlives a restart
+    w.start("ui", "dandelion.cli", "serve")
+    w.wait(f"{w.base}/")
+    pg.goto(f"{w.base}/settings")
+    expect(pg.locator("#default_model")).to_have_value("claude-opus-medium")
+    pg.goto(w.base)
+    expect(pg.locator("#modelPicker select")).to_have_value("claude-opus-medium")
+    pg.goto(f"{w.base}/settings")
     backups = pg.locator("#backups")
     backups.get_by_label("Backup folder").fill(str(w.tmp / "my backups"))
     backups.get_by_role("button", name="Back up now").click()
