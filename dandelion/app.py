@@ -799,7 +799,8 @@ def _dialog_leaf(label, full, active, where=""):
                   cls="conv-dup", title="Download this dialog as a Jupyter notebook"),
                 sync_item,
                 Hr(),
-                Button("Delete", type="button", cls="conv-del", **{"data-dialog": full}),
+                Button("Delete", type="button", cls="conv-del", **{"data-dialog": full},
+                       title="⌘⌫ (Ctrl+⌫) deletes the highlighted dialog"),
                 cls="conv-menu"),
             cls="conv-actions"),
         cls="conv-row", **{"data-dialog": full, "data-leaf": label})
@@ -863,7 +864,8 @@ def Sidebar():
     sel_bar = Div(
         Span("0 selected", id="selCount", cls="sel-count"),
         Button("Move…", type="button", cls="sel-move", title="Move to a folder"),
-        Button("Delete", type="button", cls="sel-del", onclick="window.__deleteDialogSel()"),
+        Button("Delete", type="button", cls="sel-del", title="Delete them (⌘⌫ or Ctrl+⌫)",
+               onclick="window.__deleteDialogSel()"),
         Button("✕", type="button", cls="sel-clear", title="Clear the selection (Esc)",
                aria_label="Clear the selection", onclick="window.__clearDialogSel()"),
         id="selBar", cls="sel-bar", style="display:none")

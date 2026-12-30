@@ -544,6 +544,51 @@ def duplicate_and_delete_a_dialog(pg, w):
     expect(notice).to_have_count(0)
 
 
+@step
+def cmd_backspace_deletes_the_highlighted_dialog(pg, w):
+    asked, answer = [], {"yes": False}
+
+    def on_dialog(d):
+        asked.append(d.message)
+        d.accept() if answer["yes"] else d.dismiss()
+    pg.on("dialog", on_dialog)
+    row = lambda n: pg.locator(f".tree-root .conv-row[data-dialog='{n}']")  # noqa: E731
+    names = []
+    for text in ("one", "two", "three"):
+        names.append(new_dialog(pg, w))
+        send(pg, text, "note")
+    one, two, three = names
+    pg.goto(f"{w.base}/open?dialog={three}")
+    box = pg.locator("#composerInput")
+    box.click()
+    pg.keyboard.type("unsent words")
+    for _ in range(2):                                           # erases text, and only text
+        pg.keyboard.press("ControlOrMeta+Backspace")
+    box.fill("unsent words")
+    pg.wait_for_timeout(2100)
+    pg.keyboard.press("ControlOrMeta+Backspace")
+    assert not asked, asked
+    box.fill("")
+    pg.locator("#stream .row").first.click()                     # a cell is highlighted instead
+    expect(pg.locator("#stream .row.selected")).to_have_count(1)
+    pg.keyboard.press("ControlOrMeta+Backspace")
+    assert not asked, asked
+    pg.goto(f"{w.base}/open?dialog={three}")                     # just opened: it is highlighted
+    pg.keyboard.press("ControlOrMeta+Backspace")
+    assert len(asked) == 1 and three.split("/")[-1] in asked[0], asked
+    expect(row(three)).to_have_count(1)                          # answered no
+    row(one).locator("a.conv").click(modifiers=["ControlOrMeta"])
+    row(two).locator("a.conv").click(modifiers=["ControlOrMeta"])
+    answer["yes"] = True
+    pg.keyboard.press("ControlOrMeta+Backspace")
+    expect(row(one)).to_have_count(0)
+    expect(row(two)).to_have_count(0)
+    expect(row(three)).to_have_count(1)
+    assert "2 dialogs" in asked[1], asked
+    pg.locator("#undo-notice").get_by_role("button", name="Undo", exact=True).click()
+    expect(row(one)).to_have_count(1)
+
+
 def drag(pg, src, dst) -> None:
     """Drags like a hand: the list only starts a drag once the mouse has moved a little."""
     a, b = src.bounding_box(), dst.bounding_box()
