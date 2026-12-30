@@ -603,6 +603,27 @@ def folders_are_made_filled_moved_and_deleted(pg, w):
 
 
 @step
+def a_new_dialog_names_itself(pg, w):
+    old = new_dialog(pg, w)
+    send(pg, "x_named = 41", "code")
+    expect(pg.locator("#stream .row").first).to_contain_text("x_named")
+    assert dialog_of(pg) == old
+    send(pg, "Why is the sky blue at noon?", "prompt")
+    name = "untitled/why-is-the-sky-blue-at-noon"
+    expect(pg.locator("#stream")).to_have_attribute("data-dialog", name)
+    expect(cell(pg, -1)).to_contain_text("answer = 42")          # the answer still comes
+    expect(pg.locator(".title-edit")).to_have_value(name)
+    rows = pg.locator(f".side .conv-row[data-dialog='{name}']")
+    expect(rows.last.locator("a.conv")).to_contain_text("why-is-the-sky-blue")
+    expect(pg.locator(f".side .conv-row[data-dialog='{old}']")).to_have_count(0)
+    send(pg, "print(x_named + 1)", "code")                       # its variables came along
+    expect(cell(pg, -1).locator(".out")).to_contain_text("42")
+    pg.reload()
+    assert dialog_of(pg) == name
+    expect(pg.locator("#stream .row")).to_have_count(3)
+
+
+@step
 def a_page_opened_to_read_stays_beside_its_dialog(pg, w):
     a = new_dialog(pg, w)
     other = pg.context.new_page()

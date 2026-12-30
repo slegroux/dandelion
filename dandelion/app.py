@@ -344,7 +344,7 @@ _STATE_LOCK = threading.Lock()
 # else fall back to the module-global STATE. That fallback is what keeps the
 # existing suite working unchanged: tests call handlers directly (no request →
 # no session in scope) and keep seeing/setting global STATE exactly as before.
-PER_TAB = ("dialog", "editing", "focus_start", "scroll_to", "flash")
+PER_TAB = ("dialog", "editing", "focus_start", "scroll_to", "flash", "renamed_from")
 SESSIONS: dict[str, dict] = {}
 # The current request's session id, or None when no request is in scope (import
 # time, background threads, direct test calls). Set by _SessionScope per request.
@@ -2173,8 +2173,9 @@ def Stream():
         extra = extra + (Div(flash, cls="flash", id="flash"),
                          Script("setTimeout(function(){var f=document.getElementById('flash');"
                                 "if(f)f.remove();},2400);"))
+    was = pop_cur("renamed_from", None)           # just named itself: sidebar.js updates the page
     return Div(inner, Script(STREAM_JS), *extra, cls="stream", id="stream",
-               **{"data-dialog": cur("dialog")})
+               **{"data-dialog": cur("dialog"), **({"data-was": was} if was else {})})
 
 
 COMPOSER_JS = _static_text("js/composer.js")
@@ -3535,6 +3536,59 @@ def rename_dialog(old: str, new: str):
     return Page()
 
 
+# ---- new dialogs name themselves ---------------------------------------------
+_PLACEHOLDER = re.compile(r"dialog-\d+|untitled(-\d+)?")       # the names /new and /group/new give
+_NAME_LATER: set[str] = set()       # a cell was running when the first question came
+
+
+def _name_from(m) -> str:
+    """The dialog name a cell suggests: a note's first heading or a question's first
+    line, as `a-few-words`. "" when it has none, or too little to tell dialogs apart."""
+    text = re.sub(r"```.*?(```|\Z)", "", (m.content or "").replace("\r\n", "\n"), flags=re.S)
+    if m.msg_type == "note":
+        found = re.search(r"^ {0,3}#{1,6}[ \t]+(.+)", text, flags=re.M)
+        text = found.group(1) if found else ""
+    elif m.msg_type != "prompt":
+        return ""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)        # a link: its words
+    text = re.sub(r"https?://\S+|\$`[^`]*`", " ", text)
+    text = re.sub(r"['’]", "", text)                             # don't -> dont
+    line = next((ln for ln in text.splitlines() if re.search(r"\w", ln)), "")
+    slug = _clean_path("-".join(re.findall(r"\w+", line.lower())).strip("_-")) or ""
+    if len(slug) > 40:
+        slug = slug[:41].rpartition("-")[0] or slug[:40]         # whole words
+    return slug if len(slug) >= 6 and not _PLACEHOLDER.fullmatch(slug) else ""
+
+
+def _unnamed() -> bool:
+    """Is the open dialog still waiting for a name? Asked before a cell is added or
+    changed: once a question or heading is there, the name is left alone, so a dialog
+    from before this, or one renamed back by hand, never changes by itself."""
+    d, backend = cur("dialog"), STATE["backend"]
+    return bool(_PLACEHOLDER.fullmatch(d.rsplit("/", 1)[-1])) and hasattr(backend, "rename") \
+        and (d in _NAME_LATER or not any(_name_from(m) for m in _cells(backend, d)))
+
+
+def _name_dialog(m) -> None:
+    """Name the open dialog, `_unnamed()` until now, after its cell `m`; its folder stays.
+    Called before `m` runs. Best effort: the cell matters more than the name."""
+    slug, old = _name_from(m) if m is not None else "", cur("dialog")
+    if not slug:
+        return
+    if any(k[0] == old for k in list(STATE["pending_run"])):     # the kernel would wait for it
+        _NAME_LATER.add(old)
+        return
+    folder = old.rpartition("/")[0]
+    try:
+        new = _unique_dialog(STATE["backend"], f"{folder}/{slug}" if folder else slug)
+        _rename_one(old, new)
+        _NAME_LATER.discard(old)
+        set_cur("renamed_from", old)
+        groupslib.rename_dialog(old, new)
+    except Exception as e:  # noqa: BLE001
+        _dbg(f"naming {old!r} failed: {type(e).__name__}: {e}")
+
+
 # ---- sidebar editing: groups (name prefixes) and their arrangement ----------
 def _clean_path(name: str) -> str | None:
     """A group or dialog path as typed: NFC-normalised, trimmed, no empty/./..
@@ -3699,7 +3753,8 @@ def open_dialog(dialog: str):
 @rt("/new")
 def new_dialog():
     n = 1
-    existing = set(STATE["backend"].list_dialogs())
+    # a number used before may be the address of a tab whose dialog has its own name now
+    existing = {*STATE["backend"].list_dialogs(), *_MOVED}
     while f"untitled/dialog-{n}" in existing:
         n += 1
     _set_dialog(f"untitled/dialog-{n}")
@@ -3893,7 +3948,10 @@ def send(content: str, msg_type: str = "prompt", model: str = None,
         backend = STATE["backend"]
         use_model = STATE["model"] if msg_type == "prompt" else None
         use_mode = STATE["ai_mode"] if msg_type == "prompt" else None
+        unnamed = _unnamed()
         m = backend.add(cur("dialog"), content, msg_type, model=use_model, ai_mode=use_mode)
+        if unnamed:
+            _name_dialog(m)
         set_cur("scroll_to", m.id)           # render scrolls to the new cell
         if msg_type == "prompt" and _can_stream(backend, use_model):
             # Defer the AI call: the page renders an SSE-wired answer that streams
@@ -3970,9 +4028,12 @@ def cell_run(id: str, content: str = ""):
     backend = STATE["backend"]
     if _msg_by_id(backend, cur("dialog"), id) is None:
         return _gone(_NO_CELL)
+    unnamed = _unnamed()
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
     m = _msg_by_id(backend, cur("dialog"), id)
+    if unnamed:
+        _name_dialog(m)
     _apply_selected_model(backend, cur("dialog"), m)    # picker is authoritative on run
     if m is not None and m.msg_type == "prompt" and _can_stream(backend, m.model):
         _set_pending_stream(cur("dialog"), id)          # re-ask, streamed live
@@ -4386,8 +4447,11 @@ def cell_save(id: str, content: str = ""):
     backend = STATE["backend"]
     if _msg_by_id(backend, cur("dialog"), id) is None:
         return _gone(_NO_CELL)
+    unnamed = _unnamed()
     if hasattr(backend, "update"):
         backend.update(cur("dialog"), id, content)
+    if unnamed:
+        _name_dialog(_msg_by_id(backend, cur("dialog"), id))
     return Stream()
 
 

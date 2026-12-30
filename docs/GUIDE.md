@@ -382,6 +382,10 @@ Every message is a live cell, like a notebook:
   **Move to folder…** in its **⋯** menu and pick one or type a new name. For several, Shift- or
   ⌘-click them, or choose **Select several** in the **⋯** menu. A folder's own **⋯** menu
   renames, moves or deletes it, and it can be dragged onto another folder.
+- **A new dialog names itself** after its first question or a note's first heading
+  (`why-does-attention-scale`), in the folder it is in. Until then it is called `dialog-1` or
+  `untitled`. It happens once, and never to a name you gave. To change it, edit the title at
+  the top, or choose **Rename** in its **⋯** menu.
 - **Recent** lists the five dialogs changed last.
 - **Deleting a dialog** (its **⋯** menu in the sidebar) can be undone: **Undo** stays at
   the top of the page for 10 minutes, or until Dandelion restarts.

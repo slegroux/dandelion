@@ -408,3 +408,32 @@ window.__filterDialogs = function(q){
     });
   });
 })();
+
+// A new dialog names itself after its first question or heading: the swapped-in #stream
+// says so (data-was), and the rest of the page follows without a reload.
+document.addEventListener('htmx:afterSwap', function(){
+  var s = document.getElementById('stream'), was = s && s.getAttribute('data-was');
+  if(!was) return;
+  s.removeAttribute('data-was');
+  var name = s.getAttribute('data-dialog'), leaf = name.split('/').pop();
+  history.replaceState(null, '', '/open?dialog=' + encodeURIComponent(name) + location.hash);
+  if(window.__clearDialogSel) window.__clearDialogSel();      // it may hold the old name
+  var form = document.querySelector('.title-form'), box = form && form.elements['new'];
+  if(form){
+    if(box.value === box.defaultValue) box.value = name;      // not while it's being typed in
+    box.defaultValue = name;
+    form.elements['old'].value = name;
+  }
+  document.querySelectorAll('.side .conv-row').forEach(function(row){
+    if(row.dataset.dialog !== was) return;
+    var a = row.querySelector('a.conv');
+    a.firstChild.nodeValue = leaf; a.title = name;
+    a.setAttribute('href', '/open?dialog=' + encodeURIComponent(name));
+    row.dataset.dialog = name; row.dataset.leaf = leaf;
+    row.querySelector('.conv-dots').setAttribute('aria-label', 'Actions for ' + leaf);
+    row.querySelectorAll('[data-dialog]').forEach(function(b){ b.dataset.dialog = name; });
+    row.querySelectorAll('input[name=dialog]').forEach(function(i){ i.value = name; });
+    row.querySelectorAll('a[href^="/dialog/export"]').forEach(function(x){
+      x.setAttribute('href', '/dialog/export/ipynb?dialog=' + encodeURIComponent(name)); });
+  });
+});

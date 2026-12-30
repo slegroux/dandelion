@@ -316,3 +316,91 @@ def test_groups_json_never_names_local_only_dialogs():
     assert groups.load() == before                              # the arrangement is kept here
     groups._path().write_text('{"order": {"": ["d:pub"]}, "expanded": []}')
     assert groups.load()["order"] == {"": ["d:pub"]}            # another machine's change wins
+
+
+# ---- new dialogs name themselves ---------------------------------------------
+@pytest.fixture
+def fresh(backend, monkeypatch):
+    """A new, empty dialog in a folder, as the page's own requests see it."""
+    for store in ("_MOVED", "_NAME_LATER"):
+        monkeypatch.setattr(app, store, type(getattr(app, store))())
+    monkeypatch.setitem(app.STATE, "pending_run", {})
+    monkeypatch.setitem(app.STATE, "pending_stream", None)
+    backend.messages("speech/untitled")
+    app.STATE["dialog"] = "speech/untitled"
+    return backend
+
+
+@pytest.mark.parametrize("kind, text, name", [
+    ("prompt", "Why does attention scale by √d_k?", "why-does-attention-scale-by-d_k"),
+    ("prompt", "What's `np.dot`?\nmore", "whats-np-dot"),
+    ("prompt", "```python\nx = 1\n```\nWhat does this print?", "what-does-this-print"),
+    ("prompt", "Summarize https://example.com/a?token=s3cret please", "summarize-please"),
+    ("prompt", "a/b ../ testing", "a-b-testing"),
+    ("prompt", "Pourquoi l’été est chaud", "pourquoi-lété-est-chaud"),
+    ("prompt", "word " * 30, "word-word-word-word-word-word-word-word"),
+    ("prompt", "x" * 90, "x" * 40),
+    ("prompt", "hi", ""),
+    ("note", "Some text\r\n## Mel *spectrograms*\r\nmore", "mel-spectrograms"),
+    ("note", "no heading here", ""),
+    ("note", "# Untitled", ""),
+    ("code", "# not a heading", ""),
+])
+def test_the_name_a_cell_suggests(kind, text, name):
+    b = MockBackend()
+    assert app._name_from(b.add("d", text, kind)) == name
+
+
+def test_a_new_dialog_is_named_after_its_first_question(fresh):
+    app.send("x = 1", "code")
+    assert app.cur("dialog") == "speech/untitled"               # code says nothing yet
+    html = to_xml(app.send("What is a mel filterbank?", "prompt"))
+    assert app.cur("dialog") == "speech/what-is-a-mel-filterbank"
+    assert 'data-was="speech/untitled"' in html
+    assert "speech/untitled" not in fresh.list_dialogs()
+    assert len(fresh.messages("speech/what-is-a-mel-filterbank")) == 2
+    assert app._live_name("speech/untitled") == "speech/what-is-a-mel-filterbank"
+    assert "data-was" not in to_xml(app.send("And why is it log scaled?", "prompt"))
+    assert app.cur("dialog") == "speech/what-is-a-mel-filterbank"  # once
+
+
+def test_a_heading_saved_in_a_cell_names_it_and_a_taken_name_gets_a_number(fresh):
+    fresh.add("speech/mel-scale", "x", "note")
+    m = fresh.add("speech/untitled", "", "note")
+    app.cell_save(m.id, "# Mel scale")
+    assert app.cur("dialog") == "speech/mel-scale-2"
+
+
+def test_names_already_settled_are_left_alone(fresh):
+    app.STATE["dialog"] = "scratch"                             # chosen by the user
+    app.send("What is a mel filterbank?", "prompt")
+    assert app.cur("dialog") == "scratch"
+    fresh.add("untitled/dialog-4", "An older question here", "prompt")
+    app.STATE["dialog"] = "untitled/dialog-4"                   # used before names were automatic
+    app.send("What is a mel filterbank?", "prompt")
+    assert app.cur("dialog") == "untitled/dialog-4"
+
+
+def test_naming_waits_for_a_running_cell(fresh, monkeypatch):
+    monkeypatch.setitem(app.STATE, "pending_run", {("speech/untitled", "_c"): "r1"})
+    app.send("What is a mel filterbank?", "prompt")
+    assert app.cur("dialog") == "speech/untitled"
+    monkeypatch.setitem(app.STATE, "pending_run", {})
+    app.send("And why is it log scaled?", "prompt")
+    assert app.cur("dialog") == "speech/and-why-is-it-log-scaled"
+
+
+def test_a_failed_naming_keeps_the_question(fresh, monkeypatch):
+    def fail(*_a):
+        raise OSError("disk")
+    monkeypatch.setattr(app, "_rename_one", fail)
+    app.send("What is a mel filterbank?", "prompt")
+    assert [m.content for m in fresh.messages("speech/untitled")] == ["What is a mel filterbank?"]
+
+
+def test_new_never_reuses_a_number_another_tab_may_still_show(fresh):
+    app.new_dialog()
+    assert app.cur("dialog") == "untitled/dialog-1"
+    app.send("What is a mel filterbank?", "prompt")
+    app.new_dialog()
+    assert app.cur("dialog") == "untitled/dialog-2"
