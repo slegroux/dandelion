@@ -44,6 +44,7 @@ _SVG_TAGS = {
 _HTML_TAGS = nh3.ALLOWED_TAGS | _SVG_TAGS | {
     "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
     "div", "span", "pre", "figure", "figcaption", "details", "summary", "img", "title",
+    "audio", "video", "source",
 }
 _SVG_GEOM = {
     "d", "fill", "fill-rule", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset",
@@ -63,6 +64,10 @@ _HTML_ATTRS = {
     "*": {"class", "id", "style", "title", "colspan", "rowspan", "scope", "align"},
     "img": {"src", "alt", "width", "height"},
     "a": {"href", "title"},
+    "audio": {"src", "controls", "loop", "muted", "preload"},
+    "video": {"src", "controls", "loop", "muted", "preload", "autoplay", "playsinline",
+              "width", "height"},
+    "source": {"src", "type"},
     **{t: _SVG_GEOM | {"class", "id", "style"} for t in _SVG_TAGS},
 }
 # These point at a shape or gradient of the same picture, never at another file.
@@ -70,8 +75,18 @@ for _t in ("use", "linearGradient", "radialGradient", "pattern"):
     _HTML_ATTRS[_t] = _HTML_ATTRS[_t] | {"href", "xlink:href"}
 
 
+# A picture, sound or video written into the page itself (GIFs, matplotlib's to_html5_video).
+_MEDIA_DATA = re.compile(r"\s*data:(image|audio|video)/[\w.+-]+(;[\w=.,+-]+)*;base64,[\w+/=\s]*\Z", re.A)
+
+
 def _local_refs(tag: str, attr: str, value: str) -> str | None:
-    """Drops the SVG references that lead out of the picture (a tracker, another file)."""
+    """Drops the SVG references that lead out of the picture (a tracker, another file),
+    and every data: address that isn't a picture, sound or video."""
+    if value.lstrip().lower().startswith("data:"):
+        media = attr == "src" and tag in ("img", "audio", "video", "source")
+        return value if media and _MEDIA_DATA.match(value) else None
+    if attr == "src" and tag != "img" and not re.match(r"\s*https?://", value, re.I):
+        return None                                  # not one of this app's own addresses
     if tag in _SVG_TAGS:
         if attr == "href" and not value.strip().startswith("#"):
             return None
@@ -86,7 +101,8 @@ def _sanitize(html: str) -> str:
     event handlers, and dangerous URLs while keeping tables/plots)."""
     # An SVG file starts with an XML declaration and a doctype: not part of a page.
     html = re.sub(r"^\s*(<\?xml.*?\?>\s*|<!DOCTYPE[^>]*>\s*)+", "", html or "", flags=re.S | re.I)
-    return nh3.clean(html, tags=_HTML_TAGS, attributes=_HTML_ATTRS, attribute_filter=_local_refs)
+    return nh3.clean(html, tags=_HTML_TAGS, attributes=_HTML_ATTRS, attribute_filter=_local_refs,
+                     url_schemes=nh3.ALLOWED_URL_SCHEMES | {"data"})
 
 
 # ---- cell → nbformat mapping ------------------------------------------------
@@ -125,6 +141,10 @@ def _outputs(output: str, rich: list, execution_count: int) -> list[dict]:
             html = f'<audio controls src="data:audio/wav;base64,{data}"></audio>'
             nodes.append({"output_type": "display_data",
                           "data": {"text/html": html}, "metadata": {}})
+            continue
+        if mime == "video/mp4":
+            nodes.append({"output_type": "display_data", "metadata": {}, "data": {
+                "text/html": f'<video controls loop src="data:video/mp4;base64,{data}"></video>'}})
             continue
         if mime in ("text/html", "image/svg+xml"):
             data = _sanitize(data)               # publish-path only (see _sanitize)

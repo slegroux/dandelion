@@ -207,6 +207,45 @@ def a_plot_and_a_table_show(pg, w):
 
 
 @step
+def a_sound_keeps_playing_while_cells_run(pg, w):
+    new_dialog(pg, w)
+    tone = "import numpy as np\nfrom dandelion.audio import play\nplay(0.1 * np.sin(np.arange(44100 * 60) / 20), 44100)"
+    send(pg, tone, "code")
+    player = cell(pg, 0).locator("audio.cell-audio")
+    expect(player).to_be_visible(timeout=30000)
+    pg.evaluate("window.__p = document.querySelector('audio.cell-audio'); window.__stops = 0;"
+                "__p.muted = true; __p.addEventListener('pause', () => window.__stops++); __p.play()")
+    pg.wait_for_function("window.__p.currentTime > 0.3")
+    send(pg, "1 + 1", "code")
+    expect(cell(pg, 1).locator(".out")).to_have_text("2")
+    before = pg.evaluate("window.__p.currentTime")
+    pg.wait_for_function("t => window.__p.currentTime > t + 0.3", arg=before)
+    assert pg.evaluate("document.contains(window.__p) && !window.__p.paused && !window.__stops")
+    assert pg.locator("audio").count() == 1
+    press(cell(pg, 0), "Run")                                # its own cell runs again: it stops
+    pg.wait_for_function("window.__p.paused && !document.contains(window.__p)")
+    expect(player).to_be_visible(timeout=30000)
+
+
+@step
+def animations_show(pg, w):
+    new_dialog(pg, w)
+    anim = ("import matplotlib.pyplot as plt\nfrom matplotlib.animation import FuncAnimation\n"
+            "fig, ax = plt.subplots(figsize=(3, 2)); l, = ax.plot([0, 1])\n"
+            "a = FuncAnimation(fig, lambda i: l.set_ydata([i / 9, 1]), frames=5)\n")
+    send(pg, anim + "a", "code")
+    expect(cell(pg, 0).locator("video.cell-img, img.cell-img")).to_be_visible(timeout=60000)
+    send(pg, anim + "class H:\n    def _repr_html_(self): return a.to_jshtml()\nh = H(); h", "code")
+    frame = cell(pg, 1).frame_locator("iframe.cell-frame")
+    expect(frame.locator("img")).to_be_visible(timeout=60000)
+    frame.get_by_title("Pause").click()
+    a = frame.locator("img").get_attribute("src")
+    frame.get_by_title("Next frame").click()
+    assert frame.locator("img").get_attribute("src") != a
+    assert cell(pg, 1).locator("iframe").bounding_box()["height"] > 200
+
+
+@step
 def output_streams_and_stop_stops(pg, w):
     new_dialog(pg, w)
     send(pg, "import time\nfor i in range(1000):\n    print('tick', i, flush=True)\n    time.sleep(0.1)", "code")

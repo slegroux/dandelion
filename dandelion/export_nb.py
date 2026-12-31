@@ -29,11 +29,14 @@ def _code_outputs(m) -> list:
         outs.append({"output_type": "stream", "name": "stdout", "text": _lines(m.output)})
     for item in m.rich:
         t, data = item.get("type", ""), item.get("data", "")
-        if t in ("image/png", "image/jpeg"):
+        if t in ("image/png", "image/jpeg", "image/gif"):
             outs.append({"output_type": "display_data", "data": {t: data}, "metadata": {}})
         elif t in ("text/html", "image/svg+xml") and isinstance(data, str):
             outs.append({"output_type": "display_data",
                          "data": {t: _lines(data)}, "metadata": {}})
+        elif t == "video/mp4":
+            outs.append({"output_type": "display_data", "data": {"text/html": [
+                f'<video controls loop src="data:video/mp4;base64,{data}"></video>']}, "metadata": {}})
         elif t == "audio/wav":                     # as a player: Jupyter shows no bare audio
             outs.append({"output_type": "display_data", "data": {"text/html": [
                 f'<audio controls src="data:audio/wav;base64,{data}"></audio>']}, "metadata": {}})
@@ -109,7 +112,8 @@ def to_markdown(msgs, image=_inline_image) -> str:
     return "\n\n".join(out) + "\n"
 
 
-_IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/svg+xml": "svg"}
+_IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/svg+xml": "svg",
+              "image/gif": "gif"}
 
 
 MARKER = "<!-- exported by Dandelion -->"

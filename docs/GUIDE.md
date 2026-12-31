@@ -223,8 +223,9 @@ differences:
 |---|---|---|
 | Where a cell runs | IPython, on the kernel's main thread | `exec()` on a worker thread, one per run; never the main thread |
 | What shows inline | the last expression, and `display()` anywhere in a cell | the last expression's value, plus any open matplotlib figures; there is no `display()` |
-| Rich output | the IPython display protocol, ipywidgets | `_repr_png_`, `_repr_jpeg_`, `_repr_svg_`, `_repr_html_`, plus `_repr_audio_wav_` for sound (Dandelion's own hook) |
-| Sound | `IPython.display.Audio` (rendered as HTML) | an object whose `_repr_audio_wav_` returns a base64 WAV |
+| Rich output | the IPython display protocol, ipywidgets | `_repr_png_`, `_repr_jpeg_`, `_repr_svg_`, `_repr_html_`, plus `_repr_audio_wav_` for sound (Dandelion's own hook); HTML that carries scripts runs in a closed-off frame, without network |
+| Sound | `IPython.display.Audio` (rendered as HTML) | an object whose `_repr_audio_wav_` returns a base64 WAV, or `IPython.display.Audio`; it keeps playing while other cells run |
+| Animations | the animation's HTML, if you ask for it | a matplotlib animation as the last line plays as a video (a GIF where `ffmpeg` isn't installed) |
 | Magics, `!shell`, top-level `await` | yes | no |
 | Run a second cell meanwhile | queued | queued ("Waiting to run", with a button to take it out); an error or Stop drops the cells still waiting, and says so |
 | Run all | queues every cell, stops at an error | the same; a bar over the cells shows how far it is, with a Stop |
@@ -236,7 +237,10 @@ What this means for your code:
 - **Return what you want shown** as the cell's last line, rather than calling `display()`.
 - **Libraries that need the main thread** (macOS windows and GUI toolkits) can't
   open a window from a cell. Run that work in a separate process and bring the
-  result back.
+  result back. [Kiln](https://github.com/slegroux/kiln) does this for you: after
+  `uv sync --inexact --extra kiln` (Apple Silicon Macs; free for noncommercial use), `kiln.show`
+  and `kiln.listen` show a sketch's frames and sound in the cell, and `kiln.launch`
+  opens it live in a window. ⋯ → Restart Python closes the windows its dialog opened.
 - **Long waits stay stoppable** if they poll in short steps (`queue.get(timeout=0.1)`
   in a loop) instead of one long blocking call.
 

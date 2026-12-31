@@ -74,7 +74,8 @@ tiny loopback MCP server exposing `list_cells`/`update_cell`/`str_replace`/`inse
 `pyproject.toml` splits **the server** (base install: FastHTML, uvicorn, renderers,
 AI SDKs — light) from **the coding environment** (`kernel` extra: numpy/pandas/torch/…
 — what *notebook code* imports). They serve different jobs and can live in different
-venvs/machines. Other extras: `paper` (marker-pdf), `web` (trafilatura), `solveit`,
+venvs/machines. Other extras: `paper` (marker-pdf), `kiln` (drawing and sound; Apple Silicon),
+`web` (trafilatura), `solveit`,
 `nbdev`, `all`. When adding a dep, put it in the group that matches where it runs.
 
 ### Ask AI — three routes

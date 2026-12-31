@@ -202,12 +202,50 @@ def _capture_figs() -> list:
     return out
 
 
+def _animation(val) -> dict | None:
+    """A matplotlib animation as a video, or as a GIF where ffmpeg isn't installed.
+    Its figure is closed, so the first frame doesn't show as a plot as well."""
+    import sys
+    import tempfile
+    ma = sys.modules.get("matplotlib.animation")
+    if ma is None or not isinstance(val, ma.Animation):
+        return None
+    ext, mime, writer = (("mp4", "video/mp4", "ffmpeg") if ma.writers.is_available("ffmpeg")
+                         else ("gif", "image/gif", "pillow"))
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, f"animation.{ext}")
+            val.save(path, writer=writer)
+            with open(path, "rb") as f:
+                data = _b64(f.read())
+        sys.modules["matplotlib.pyplot"].close(val._fig)
+    except Exception as e:  # noqa: BLE001 — shown as before: its repr and its first frame
+        print(f"The animation could not be drawn: {type(e).__name__}: {e}")
+        return None
+    return {"type": mime, "data": data}
+
+
+def _kiln_windows() -> list:
+    """The live windows Kiln has open (kiln.launch), of every dialog: it keeps one list."""
+    import sys
+    return list(getattr(sys.modules.get("kiln.notebook"), "_windows", None) or [])
+
+
+def _close_window(w) -> None:
+    try:
+        w.stop()
+    except Exception as e:  # noqa: BLE001 — closed meanwhile, or its process is gone
+        _dbg(f"_close_window: {type(e).__name__}: {e}")
+
+
 def _rich_repr(val) -> dict | None:
     """Map a value to a rich output via the IPython display protocol.
 
     Covers DataFrames (_repr_html_), PIL/other images (_repr_png_/_repr_jpeg_).
     matplotlib Figures are handled by _capture_figs, so skip them here.
     """
+    if anim := _animation(val):
+        return anim
     # A class (`pd.DataFrame`) has the same methods, unbound: it shows as its repr.
     if isinstance(val, type) or type(val).__module__.startswith("matplotlib"):
         return None
@@ -557,6 +595,9 @@ def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | 
     ns = _ns(dialog)
     ns["__dandelion_sh__"] = _sh
     err = None
+    # The windows this cell opens belong to its dialog: a kernel restart closes them. (Two
+    # dialogs opening one at the same moment can swap theirs: Kiln doesn't say who asked.)
+    others = {id(w) for w in _kiln_windows()}
     try:
         with _capture_output(buf):
             # plt.show() is a no-op under the headless Agg backend, but matplotlib
@@ -581,6 +622,10 @@ def _execute(dialog: str, code: str, buf: io.StringIO, rich_out: list) -> str | 
         print(err if isinstance(e, SystemExit) else _error_text(e, filename, code, _modname(dialog)),
               file=buf)
         _dbg(f"_execute: exec/eval raised: {err}")
+    finally:                                # also when stopped
+        opened = _kiln_windows()
+        ns["__dandelion_windows__"] = [w for w in opened if id(w) not in others
+                                       or w in ns.get("__dandelion_windows__", ())]
     rich_out[:0] = _capture_figs()         # plots created during the cell, newest cell-state
     return err
 
@@ -771,6 +816,8 @@ def reset_kernel(dialog: str) -> None:
 def _drop_kernel(dialog: str) -> None:
     import sys
     ns = KERNELS.pop(dialog, None)
+    for w in (ns or {}).get("__dandelion_windows__", ()):     # closing one can take seconds
+        threading.Thread(target=_close_window, args=(w,), daemon=True).start()
     CLI_SESSIONS.pop(dialog, None)
     CODEX_SESSIONS.pop(dialog, None)
     # The backing module still references the whole namespace via sys.modules: drop it

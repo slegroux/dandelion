@@ -65,6 +65,14 @@ solveit = ["solveit_client"]
 # tangles them into the .py package + docs.
 #   uv sync --inexact --extra nbdev
 nbdev = ["nbdev"]
+
+# Kiln (https://github.com/slegroux/kiln): drawing, shaders and sound from code cells, inline
+# (kiln.show, kiln.listen) or in a live window (kiln.launch). Apple Silicon Macs only, and
+# free for noncommercial use only (its own licence). PyPI's kiln-gl is an old version.
+#   uv sync --inexact --extra kiln
+kiln = [
+    "kiln-gl[sound,notebook,video] @ https://github.com/slegroux/kiln/releases/download/v0.6.0/kiln_gl-0.6.0-py3-none-any.whl ; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+]
 dev = ["pytest", "ruff"]
 
 # Everything for a full local workstation in one shot (server + coding stack +
