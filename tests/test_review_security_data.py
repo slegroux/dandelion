@@ -41,19 +41,85 @@ def _drain(resp):
     return asyncio.run(go())
 
 
-def test_running_a_cell_while_another_runs_leaves_it_alone_and_says_so(backend):
+def test_a_cell_run_while_another_runs_waits_its_turn(backend):
     a = backend.add("runs", "import time\ntime.sleep(.4)\nprint('from A')", "code")
     b = backend.add("runs", "print('from B')", "code")
-    backend.update_output("runs", b.id, "earlier B output")
     app.cell_exec(a.id)
     html = app.to_xml(app.cell_exec(b.id))
-    assert "still running" in html
-    assert app._pending_run_id("runs", b.id) is None and b.output == "earlier B output"
-    _drain(app.exec_stream("runs", a.id, app._pending_run_id("runs", a.id)))
-    assert a.output == "from A" and b.output == "earlier B output"
-    app.cell_exec(b.id)
-    _drain(app.exec_stream("runs", b.id, app._pending_run_id("runs", b.id)))
-    assert b.output == "from B"
+    assert "Waiting to run" in html and app._pending_run_id("runs", b.id) is None
+    app.cell_exec(b.id)                                 # pressed twice: still once
+    assert app._QUEUES[app._qkey(backend, "runs")].ids == [b.id]
+    _wait(lambda: b.output)                             # no page follows either of them
+    assert (a.output, b.output) == ("from A", "from B")
+    _wait(lambda: not app.STATE["pending_run"] and not app._QUEUES)
+
+
+def test_a_run_is_saved_with_no_page_open(backend):
+    a = backend.add("runs", "print('kept')", "code")
+    app.cell_exec(a.id)
+    _wait(lambda: a.output == "kept" and not app.STATE["pending_run"])
+    assert HttpKernelBackend(backend.target).messages("runs")[0].output == "kept"   # on disk
+
+
+def test_run_all_goes_in_order_and_stops_at_the_first_error(backend):
+    src = ["import time; time.sleep(.5); x = 1", "x += 1; print(x)", "1/0", "print('never')"]
+    cells = [backend.add("runs", c, "code") for c in src]
+    backend.add("runs", "a note", "note")
+    html = app.to_xml(app.cell_run_all())
+    assert "of 4" in html and 'hx-post="/run/stop"' in html
+    _wait(lambda: not app.STATE["pending_run"])
+    assert cells[1].output == "2" and "ZeroDivisionError" in cells[2].output
+    assert cells[3].output == "" and not app._QUEUES
+    assert "Stopped at cell 3. 1 waiting cell not run." in app.to_xml(app.Stream())
+    assert "Stopped at" not in app.to_xml(app.Stream())         # said once
+
+
+def test_run_all_pressed_twice_runs_once(backend):
+    cells = [backend.add("runs", c, "code")
+             for c in ("import time; time.sleep(.2); n = globals().get('n', 0) + 1", "print(n)")]
+    app.cell_run_all()
+    app.cell_run_all()
+    _wait(lambda: not app.STATE["pending_run"])
+    assert cells[1].output == "1"
+
+
+def test_stop_drops_the_waiting_cells(backend):
+    a = backend.add("runs", "import time\nfor _ in range(500): time.sleep(.01)", "code")
+    b, c = (backend.add("runs", f"print({i})", "code") for i in range(2))
+    for m in (a, b, c):
+        app.cell_exec(m.id)
+    app.cell_stop(b.id)                                 # takes only that one out
+    assert app._QUEUES[app._qkey(backend, "runs")].ids == [c.id]
+    html = app.to_xml(app.cell_stop(a.id))
+    assert "Stopping" in html and "1 waiting cell not run" in html
+    _wait(lambda: not app.STATE["pending_run"])
+    assert "KeyboardInterrupt" in a.output and b.output == c.output == ""
+
+
+def test_the_queue_follows_a_rename_and_skips_deleted_cells(backend):
+    a, b, c = (backend.add("runs", src, "code")
+               for src in ("import time; time.sleep(.4)", "print('b')", "print('c')"))
+    for m in (a, b, c):
+        app.cell_exec(m.id)
+    backend.delete("runs", b.id)
+    backend.delete("runs", a.id)                        # its run goes on; the page follows it
+    assert "hidden" in app.to_xml(app._run_bar()[0])
+    threading.Thread(target=app._rename_one, args=("runs", "renamed"), daemon=True).start()
+    _wait(lambda: c.output == "c")
+    assert b.output == ""
+
+
+def test_restart_and_delete_empty_the_queue(backend):
+    for end in (app.kernel_restart, lambda: app._delete_dialogs(["runs"])):
+        a, b = (backend.add("runs", src, "code")
+                for src in ("import time\nfor _ in range(500): time.sleep(.01)", "print('b')"))
+        app.STATE["dialog"] = "runs"
+        app.cell_exec(a.id)
+        app.cell_exec(b.id)
+        end()
+        assert not app._QUEUES
+        _wait(lambda: not app._RUN_CODE)
+        assert b.output == ""
 
 
 def test_a_cell_edited_while_it_runs_does_not_get_the_old_sources_output(backend):
@@ -305,21 +371,74 @@ def test_a_question_asked_again_is_answered_even_if_the_old_answer_ends_first(as
     assert m.output == "new answer"
 
 
-def test_an_older_kernel_that_answers_with_the_active_runs_id_counts_as_busy(backend):
+def test_an_older_kernel_that_answers_with_the_active_runs_id_counts_as_busy(backend, monkeypatch):
     a = backend.add("runs", "import time\ntime.sleep(.3)\nprint('from A')", "code")
     b = backend.add("runs", "print('from B')", "code")
     app.cell_exec(a.id)
     run = app._pending_run_id("runs", a.id)
+    monkeypatch.setitem(app.STATE, "pending_run", {})   # this page lost track of it
     backend.exec_start = lambda dialog, mid: run
     assert "still running" in app.to_xml(app.cell_exec(b.id))
     _drain(app.exec_stream("runs", a.id, run))
     assert a.output == "from A" and b.output == "" and app._pending_run_id("runs", b.id) is None
 
 
-def test_code_sent_from_the_composer_while_a_cell_runs_is_kept_as_a_cell(backend):
-    app.send("import time\ntime.sleep(.3)\nprint('from A')", "code")
+def test_code_sent_from_the_composer_while_a_cell_runs_runs_next(backend):
+    app.send("import time\ntime.sleep(1)\nprint('from A')", "code")
     html = app.to_xml(app.send("print('from B')", "code"))
     a, b = backend.messages("runs")
-    assert "still running" in html and b.content == "print('from B')" and b.output == ""
-    _drain(app.exec_stream("runs", a.id, app._pending_run_id("runs", a.id)))
-    assert a.output == "from A" and b.output == ""
+    assert "Waiting to run" in html
+    _wait(lambda: b.output == "from B")
+    assert a.output == "from A"
+
+
+# ---- Stop for an answer -------------------------------------------------------
+def test_stopping_an_answer_keeps_what_arrived(ask, monkeypatch):
+    _, m = ask
+    go, _ = _slow(monkeypatch, "```python\nx = 1", " and the rest")
+    app._set_pending_stream("ans", m.id)
+    assert 'hx-post="/cell/stop"' in app.to_xml(app.Stream())
+    _leave_after_first_event(m.id)
+    app.cell_stop(m.id)
+    go.set()
+    _wait(lambda: not app._answer_pending("ans", m.id))
+    assert m.output == "```python\nx = 1\n```\n\n_[stopped]_"
+
+
+def test_stopping_before_the_first_word_keeps_the_earlier_answer(ask, monkeypatch):
+    _, m = ask
+    m.output = "earlier"
+    app._set_pending_stream("ans", m.id)
+    app.cell_stop(m.id)                                 # before its page connected
+    assert not app._answer_pending("ans", m.id) and m.output == "earlier"
+
+
+@pytest.mark.parametrize("cli", ["claude_cli", "codex_cli"])
+def test_stop_ends_a_silent_cli_and_forgets_its_session(ask, monkeypatch, cli):
+    """The model may think for minutes without a word: Stop can't wait for one."""
+    import subprocess
+    import sys
+    from dandelion import claude_cli, codex_cli
+    _, m = ask
+    mod = {"claude_cli": claude_cli, "codex_cli": codex_cli}[cli]
+    m.model = "claude-opus-high" if cli == "claude_cli" else "codex-default-high"
+    procs = []
+
+    def popen(*a, **k):
+        procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                      stdout=subprocess.PIPE, text=True))
+        return procs[0]
+    monkeypatch.setattr(mod, "_popen", popen)
+    monkeypatch.setattr(claude_cli, "_build_cmd", lambda *a, **k: (claude_cli._Argv(["claude"]), "sid"))
+    monkeypatch.setattr(codex_cli, "codex_bin", lambda: "codex")
+    monkeypatch.setattr(app, "stream_claude", claude_cli.stream)
+    monkeypatch.setattr(app, "stream_codex", codex_cli.stream)
+    monkeypatch.setitem(mod.CLI_SESSIONS if cli == "claude_cli" else mod.CODEX_SESSIONS, "ans", {})
+    app._set_pending_stream("ans", m.id)
+    threading.Thread(target=lambda: _drain(app.stream_answer("ans", m.id)), daemon=True).start()
+    _wait(lambda: procs)
+    t = time.monotonic()
+    app.cell_stop(m.id)
+    _wait(lambda: not app._ANSWERS)
+    assert time.monotonic() - t < 3 and procs[0].poll() is not None and m.output == ""
+    assert "ans" not in (mod.CLI_SESSIONS if cli == "claude_cli" else mod.CODEX_SESSIONS)

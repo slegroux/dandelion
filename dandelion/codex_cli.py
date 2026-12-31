@@ -27,6 +27,7 @@ from .claude_cli import (
     _question_kept,
     _wants_cell_edit,
     _wants_diagram,
+    announce,
     system,
 )
 
@@ -471,6 +472,7 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
     except Exception as e:  # noqa: BLE001
         yield f"[Codex CLI failed to run: {e}]"
         return
+    announce(p)
 
     last_text = ""
     got_any = False
@@ -514,6 +516,9 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
             _record_session(dialog, info, session_id, content if asked is None else asked)
         else:                                        # failed turn: the next one starts fresh
             CODEX_SESSIONS.pop(dialog, None)
+    except GeneratorExit:                        # stopped: its session holds half a turn
+        CODEX_SESSIONS.pop(dialog, None)
+        raise
     finally:
         poll = getattr(p, "poll", None)
         if poll is not None and poll() is None:

@@ -37,7 +37,7 @@ from .claude_cli import (stream as stream_claude, call as call_claude,
                          cost_for, AI_MODES, DEFAULT_MODE)
 from .codex_cli import stream as stream_codex, RETIRED_LABELS
 from . import secrets_store, export, libraries, nbdev_export, scaffold, datadir
-from . import claude_cli, codex_cli, models as modelslib
+from . import claude_cli, client as clientlib, codex_cli, models as modelslib
 from . import groups as groupslib
 from . import paper as paperlib
 # Shared allowlist sanitizer (drops <script>, event handlers, javascript: URLs
@@ -489,7 +489,22 @@ class _Answer:
         self.edited = False              # the AI's tools changed cells during the turn
         self.done = False
         self.cancelled = False
+        self.stopped = False             # the user pressed Stop: keep what has arrived
+        self.proc = None                 # the CLI writing it
         self.cond = threading.Condition()
+
+    def started(self, proc) -> None:
+        with self.cond:
+            self.proc = proc
+            stopped = self.stopped
+        if stopped:                      # Stop came before the CLI was up
+            claude_cli.end(proc)
+
+    def stop(self) -> None:
+        with self.cond:
+            self.stopped, proc = True, self.proc
+        if proc is not None:             # it may be silent for minutes: don't wait for a word
+            claude_cli.end(proc)
 
     def push(self, text: str) -> None:
         with self.cond:
@@ -548,29 +563,176 @@ def _exec_streams(backend) -> bool:
     return isinstance(backend, HttpKernelBackend) and hasattr(backend, "exec_start")
 
 
-def _start_streamed_exec(backend, dialog: str, mid: str) -> None:
-    """Kick off an async run on the kernel and mark the cell pending so it renders
-    the live-exec view (SSE-wired). If the kernel is unreachable (run_id is None),
-    fall back to the blocking exec path so the cell still shows a readable error."""
+# Per dialog, the cells waiting for the one that runs: {(store, dialog): _Queue}. A dialog's
+# kernel does one thing at a time. An error or Stop drops what still waits, like Jupyter.
+_QUEUES: dict[tuple[str, str], "_Queue"] = {}
+_RUN_STORE: dict[str, str] = {}          # {run_id: the store (target) it belongs to}
+_RUN_NOTES: dict[tuple[str, str], str] = {}      # why a queue ended early; shown once
+_STOPPING: set[str] = set()              # run ids whose Stop was pressed
+# Held while a run is started or finished: "is something running?" and the start that
+# follows are one step, and so are a result's save and the next cell's start.
+_RUN_LOCK = threading.RLock()
+
+
+class _Queue:
+    def __init__(self, ids: list[str], every: bool = False):
+        self.ids = ids
+        self.every = every               # Run all: its progress is shown
+        self.total = len(ids)
+
+
+def _qkey(backend, dialog: str) -> tuple[str, str]:
+    return getattr(backend, "_store_key", None) or "", dialog
+
+
+def _running_in(backend, dialog: str) -> tuple[str, str] | None:
+    """(cell id, run id) of the dialog's running cell."""
+    store = _qkey(backend, dialog)[0]
+    with _STATE_LOCK:
+        return next(((mid, r) for (d, mid), r in STATE["pending_run"].items()
+                     if d == dialog and _RUN_STORE.get(r, store) == store), None)
+
+
+def _drop_queue(key: tuple[str, str], why: str = "") -> None:
+    """Forget the cells still waiting; `why` starts the message that says so."""
+    with _RUN_LOCK:
+        q = _QUEUES.pop(key, None)
+        if q is not None and q.ids and why:
+            n = len(q.ids)
+            _RUN_NOTES[key] = f"{why} {n} waiting cell{'' if n == 1 else 's'} not run."
+
+
+def _launch(backend, dialog: str, mid: str) -> str:
+    """Start the cell on the kernel: "ok", "busy" (with a run this page knows nothing
+    about) or "down". A thread follows the run, so its result is saved and the next cell
+    starts with no page open."""
     m = _msg_by_id(backend, dialog, mid)
     code = m.content if m is not None else ""
     try:
         run_id = backend.exec_start(dialog, mid)
-        with _STATE_LOCK:
-            if run_id in _RUN_CODE:           # a kernel server from before `busy`: the id is
-                raise KernelBusy(dialog)      # the active run's, and this cell didn't start
     except KernelBusy:
+        return "busy"
+    if not run_id:
+        return "down"
+    with _STATE_LOCK:
+        if run_id in _RUN_CODE:               # a kernel server from before `busy`: the id is
+            return "busy"                     # the active run's, and this cell didn't start
+        _RUN_CODE[run_id] = code
+        _RUN_STORE[run_id] = _qkey(backend, dialog)[0]
+    _set_pending_run(dialog, mid, run_id)
+    threading.Thread(target=_watch_run, args=(backend, dialog, mid, run_id), daemon=True).start()
+    return "ok"
+
+
+def _watch_run(backend, dialog: str, mid: str, run_id: str) -> None:
+    try:
+        for _ in _follow_run(backend, dialog, mid, run_id, slowest=1.0):
+            pass
+    except Exception as e:  # noqa: BLE001 — a page may still be following it
+        _dbg(f"watching a run failed: {type(e).__name__}: {e}")
+
+
+def _start_streamed_exec(backend, dialog: str, mid: str) -> None:
+    """Run the cell now, or after the one that is running. If the kernel is unreachable,
+    fall back to the blocking exec path so the cell still shows a readable error."""
+    set_cur("scroll_to", mid)
+    with _RUN_LOCK:
+        now = _running_in(backend, dialog)
+        if now is not None:
+            m = _msg_by_id(backend, dialog, mid)
+            same = now[0] == mid and m is not None and _RUN_CODE.get(now[1]) == m.content
+            q = _QUEUES.setdefault(_qkey(backend, dialog), _Queue([]))
+            if not same and mid not in q.ids:     # a double press doesn't run it twice
+                q.ids.append(mid)
+                q.total += 1
+            return
+        _RUN_NOTES.pop(_qkey(backend, dialog), None)      # about an earlier run
+        state = _launch(backend, dialog, mid)
+    if state == "busy":
         set_cur("flash", "Not run: a cell in this dialog is still running. "
                          "Stop it or wait for it to finish, then run this one again.")
-        set_cur("scroll_to", mid)
-        return
-    if run_id:
-        _set_pending_run(dialog, mid, run_id)
+    elif state == "down":
+        backend.exec(dialog, mid)
+
+
+def _run_next(key: tuple[str, str], backend) -> None:
+    """Start the next waiting cell that is still there and still code."""
+    with _RUN_LOCK:
+        while (q := _QUEUES.get(key)) is not None and q.ids:
+            m = _msg_by_id(backend, key[1], q.ids[0])
+            if m is None or m.msg_type != "code":
+                q.ids.pop(0)
+                q.total -= 1
+                continue
+            state = _launch(backend, key[1], m.id)
+            if state != "ok":
+                _drop_queue(key, "The kernel is busy with another run." if state == "busy"
+                            else "The kernel did not answer.")
+                return
+            q.ids.pop(0)
+            return
+        _QUEUES.pop(key, None)
+
+
+def _finish_run(backend, dialog: str, mid: str, run_id: str, out: str, snap: dict) -> None:
+    """Save a run that ended and start the next waiting cell. The first of the run's
+    followers does it; the others wait here until it is done."""
+    with _RUN_LOCK:
         with _STATE_LOCK:
-            _RUN_CODE[run_id] = code
-        set_cur("scroll_to", mid)
-    else:
-        backend.exec(dialog, mid)             # kernel down → sync degrade
+            code = _RUN_CODE.pop(run_id, None)
+            store = _RUN_STORE.pop(run_id, _qkey(backend, dialog)[0])
+            # where its cell is listed by now: the dialog may have been renamed
+            at = next((d for (d, _), r in STATE["pending_run"].items() if r == run_id), None)
+            _STOPPING.discard(run_id)
+        lost = snap.get("error") == "unknown run"        # the kernel restarted
+        if lost:
+            out = "[output lost: the kernel no longer has this run]"
+        m = _msg_by_id(backend, dialog, mid)
+        try:
+            if code is not None and not (lost and m is not None and m.output):
+                backend.store_result(dialog, mid, code, out, snap.get("rich") or [])
+            if code is not None and at is not None:      # else saved already, or its dialog is gone
+                latest = clientlib._LATEST.get(store, backend)
+                if snap.get("error"):
+                    n = _cell_number(latest, at, mid)
+                    _drop_queue((store, at), f"Stopped at cell {n}." if n else "Stopped.")
+                else:
+                    _run_next((store, at), latest)
+        finally:                 # last: a page drawn in between two cells must see one running
+            _clear_pending_run(dialog, mid, run_id)
+
+
+def _follow_run(backend, dialog: str, mid: str, run_id: str, slowest: float = 0.25):
+    """Poll a run until it ends, then have it saved. Yields its output so far whenever that
+    changed, and None now and then in between. A kernel that stops answering is asked for a
+    while longer: a tunnel that dropped comes back and the run is still going."""
+    last, last_beat, lost_at, pause = None, time.monotonic(), None, 0.02
+    remote = getattr(getattr(backend, "target", None), "is_remote", False)
+    while True:
+        snap = backend.exec_poll(dialog, run_id)
+        if snap.get("unreachable"):
+            lost_at = lost_at or time.monotonic()
+            if time.monotonic() - lost_at < (POLL_GRACE_S if remote else POLL_GRACE_S / 10):
+                yield None
+                time.sleep(0.5)
+                continue
+            snap["output"] = f"{last}\n{snap['output']}" if last else snap["output"]
+        else:
+            lost_at = None
+        out = snap.get("output", "")
+        if out != last:                                  # push only when it changed
+            yield out
+            last, last_beat = out, time.monotonic()
+        if snap.get("done"):
+            _finish_run(backend, dialog, mid, run_id, out, snap)
+            return
+        # A cell that prints nothing would otherwise never yield, so a closed page would
+        # go unnoticed and its connection's worker thread would stay taken.
+        if time.monotonic() - last_beat > 15:
+            yield None
+            last_beat = time.monotonic()
+        time.sleep(pause)
+        pause = min(pause * 1.5, slowest)                # quick cells are seen to end quickly
 
 
 def _set_dialog(name: str) -> None:
@@ -1145,6 +1307,42 @@ def _link_btn(m):
                   onclick="_copyMsgLink(this)", **{"data-anchor": f"#{m.id}"})
 
 
+def _stop_btn(m, title: str, label: str = "■ Stop", **kw):
+    return Button(label, type="button", cls="cell-btn del", title=title,
+                  hx_post="/cell/stop", hx_vals=json.dumps({"id": m.id}),
+                  **(kw or {"hx_swap": "none"}))
+
+
+def _exec_url(mid: str, run_id: str) -> str:
+    return f"/exec_stream?dialog={quote(cur('dialog'))}&id={mid}&run_id={quote(run_id)}"
+
+
+def _run_bar():
+    """Over the cells: how far Run all is, with a Stop, or why it ended early. And, hidden,
+    a listener for a run whose cell was deleted, so the page sees the next one start."""
+    backend = STATE["backend"]
+    key, now = _qkey(backend, cur("dialog")), _running_in(backend, cur("dialog"))
+    q = _QUEUES.get(key)                  # the note stays until the run it is about has ended
+    note = _RUN_NOTES.get(key) if now is not None else _RUN_NOTES.pop(key, None)
+    bits = []
+    if q is not None and q.every and now is not None:
+        go = f"var c=document.getElementById('cell-{now[0]}');if(c)c.scrollIntoView({{block:'nearest'}})"
+        done = q.total - len(q.ids)
+        bits.append(Div(
+            Span(cls="spinner"),
+            Button(f"Running cell {done} of {q.total}" if done else "Waiting for the running cell",
+                   type="button", cls="run-where", title="Show the running cell", onclick=go),
+            Button("■ Stop", type="button", cls="cell-btn del",
+                   title="Stop this cell and don't run the rest",
+                   hx_post="/run/stop", hx_target="#stream", hx_swap="outerHTML"),
+            cls="run-bar", id="runBar"))
+    elif note:
+        bits.append(Div(note, cls="run-bar", id="runNote", role="status"))
+    if now is not None and _msg_by_id(backend, cur("dialog"), now[0]) is None:
+        bits.append(Pre("", hidden=True, **{"data-exec-url": _exec_url(*now), "data-seq": "0"}))
+    return bits
+
+
 def _output_views(m):
     """Code output + plots/images, or the rendered AI answer for a prompt."""
     out = []
@@ -1155,19 +1353,25 @@ def _output_views(m):
             # /exec_stream and replaces this <pre>'s content as stdout arrives, with
             # a Stop button to interrupt a runaway loop. On done it reloads #stream
             # so the finished cell (rich plots, normal Run button) renders.
-            url = (f"/exec_stream?dialog={quote(cur('dialog'))}"
-                   f"&id={m.id}&run_id={quote(run_id)}")
-            stop = Button("■ Stop", type="button", cls="cell-btn del",
-                          title="Interrupt this running cell",
-                          hx_post="/cell/stop", hx_vals=json.dumps({"id": m.id}),
-                          hx_swap="none")
+            url = _exec_url(m.id, run_id)
+            swap = {"hx_target": "#stream", "hx_swap": "outerHTML"}
+            stopping = run_id in _STOPPING
+            stop = _stop_btn(m, "Interrupt this running cell", **swap) if not stopping else Span(
+                "Stops at the next Python step. If it doesn't, use ⋯ → Restart Python.", cls="muted")
             out.append(Div(
-                Div(Span(Span(cls="spinner"), "Running…", cls="thinking"), stop, cls="who"),
+                Div(Span(Span(cls="spinner"), "Stopping…" if stopping else "Running…", cls="thinking"),
+                    stop, cls="who"),
                 Pre(m.output or "", cls="out", id=f"exec-{m.id}",
                     **{"data-exec-url": url, "data-seq": str(list(STATE["pending_run"]).index(
                        (cur("dialog"), m.id)) if (cur("dialog"), m.id) in STATE["pending_run"] else 0)}),
                 cls="exec-live"))
             return out
+        q = _QUEUES.get(_qkey(STATE["backend"], cur("dialog")))
+        if q is not None and m.id in q.ids:
+            out.append(Div(Span("Waiting to run", cls="thinking"),
+                           _stop_btn(m, "Take this cell out of the queue", "✕ Don't run",
+                                     hx_target="#stream", hx_swap="outerHTML"),
+                           cls="who queued"))
         if m.output:
             out.append(Div(m.output, cls="out"))
         out += [_rich_view(it) for it in m.rich]
@@ -1180,7 +1384,8 @@ def _output_views(m):
             # arrive, otherwise a mid-notebook re-run looks like nothing happened.
             who = _model_label(m.model)
             out.append(Div(
-                Div(Span(who, cls="tag"), cls="who"),
+                Div(Span(who, cls="tag"), _stop_btn(m, "Stop this answer; what has arrived stays"),
+                    cls="who"),
                 Div(Span(Span(cls="spinner"), "Thinking…", cls="thinking"),
                     cls="bubble md", id=f"ans-{m.id}",
                     **{"data-stream-url": f"/stream?dialog={quote(cur('dialog'))}&id={m.id}"}),
@@ -2151,7 +2356,7 @@ def Stream():
             if m.id == editing else MsgRow(m, num=i)
             for i, m in enumerate(msgs, 1)
         ]
-        inner = Div(*rows, _ctx_meter(msgs), cls="wrap")
+        inner = Div(*_run_bar(), *rows, _ctx_meter(msgs), cls="wrap")
     extra = ()
     if scroll_to:
         # The #stream swap resets the scroll container to the top; bring the target
@@ -3511,6 +3716,9 @@ def _rename_one(old: str, new: str) -> None:
         for going in (_ANSWERS, STATE["pending_run"]):
             for d, mid in [k for k in going if k[0] == old]:
                 going[(new, mid)] = going.pop((d, mid))
+        for held in (_QUEUES, _RUN_NOTES):
+            if (k := _qkey(STATE["backend"], old)) in held:
+                held[(k[0], new)] = held.pop(k)
         target = STATE["target_name"]
         if (target, old) in PAPERS:
             PAPERS[(target, new)] = PAPERS.pop((target, old))
@@ -3844,6 +4052,9 @@ def _delete_dialogs(targets: list[str]):
                                    if (p := PAPERS.pop((STATE["target_name"], d), None))}
                 _DELETED[:] = [x for x in _DELETED
                                if entry["at"] - x["at"] < UNDELETE_SECS] + [entry]
+    for d in targets:
+        _drop_queue(_qkey(backend, d))
+        _RUN_NOTES.pop(_qkey(backend, d), None)
     if hasattr(backend, "reset"):                  # its variables go too; the kernel may be down
         threading.Thread(target=lambda: [backend.reset(d) for d in targets], daemon=True).start()
     with _STATE_LOCK:
@@ -4076,10 +4287,18 @@ def _answer_deltas(backend, dialog: str, m):
                              images=images, image_notes=notes, **asked)
 
 
+def _stopped_text(text: str) -> str:
+    """An answer cut short by Stop, marked so for the reader and for the AI's next turn."""
+    if len(re.findall(r"^ {0,3}```", text, flags=re.M)) % 2:
+        text += "\n```"                                  # or the mark would land in the code
+    return text + "\n\n_[stopped]_"
+
+
 def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
     """Thread body: run the turn to its end, then store the answer."""
     acc = lead = ""                                      # lead: our own note, not the model's words
     deltas = None
+    claude_cli.TURN.on_start = job.started               # so that Stop can end the CLI
     try:
         _reset_cells_dirty()                             # the AI's tools may flip this
         try:
@@ -4090,6 +4309,8 @@ def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
             for delta in deltas:
                 if job.cancelled:                        # replaced by a changed question
                     return
+                if job.stopped:                          # what comes now is the CLI's last gasp
+                    break
                 acc += delta
                 job.push(acc)
         except Exception as e:  # noqa: BLE001 — a failed turn must still end the stream
@@ -4097,9 +4318,11 @@ def _generate_answer(job: _Answer, backend, dialog: str, m) -> None:
             if acc != lead or not m.output:              # never replaces an earlier answer
                 acc += f"\n\n_[answer failed: {type(e).__name__}: {e}]_"
         job.edited = _consume_cells_dirty()              # atomic read+clear vs the MCP thread
-        if acc == lead and job.edited:                   # tool-only turn: say something
+        if job.stopped:
+            acc = _stopped_text(acc) if acc != lead else lead
+        elif acc == lead and job.edited:                 # tool-only turn: say something
             acc += "_Updated the notebook cells as requested._"
-        if acc == lead and m.output:                     # nothing new: keep the earlier answer
+        if acc == lead and (m.output or job.stopped):    # nothing new: keep the earlier answer
             job.push(m.output)
         elif not job.cancelled:
             question, model = job.source
@@ -4189,74 +4412,70 @@ def exec_stream(dialog: str, id: str, run_id: str):
     """Server-Sent-Events: stream a code cell's execution output as it runs.
 
     The browser's EventSource (see STREAM_JS) connects here for a code cell whose
-    run is pending. We poll the kernel's exec_poll ~4x/sec, emit the accumulated
-    stdout/stderr as `msg` events, and — when the run finishes — persist the final
-    output + rich outputs on the cell and emit a `done` event carrying 'reload' so
+    run is pending. We emit the accumulated stdout/stderr as `msg` events and — when the
+    run has finished and is saved (_follow_run) — emit a `done` event carrying 'reload' so
     the client refreshes #stream (rendering plots and the normal Run button)."""
-    import time
     backend = STATE["backend"]
-    m = _msg_by_id(backend, dialog, id)
 
     def gen():
-        if m is None or not hasattr(backend, "exec_poll"):
+        with _STATE_LOCK:
+            known = run_id in _RUN_CODE or run_id in STATE["pending_run"].values()
+        if hasattr(backend, "exec_poll") and (known or _msg_by_id(backend, dialog, id) is not None):
+            for out in _follow_run(backend, dialog, id, run_id):
+                # a comment line, which EventSource ignores, when there is nothing new
+                yield ": keepalive\n\n" if out is None else sse_message(Pre(out, cls="out"), event="msg")
+        else:
             _clear_pending_run(dialog, id)
-            yield sse_message(Div("reload"), event="done")
-            return
-        last = None
-        last_beat = time.monotonic()
-        lost_at = None                                   # since when the kernel is silent
-        remote = getattr(getattr(backend, "target", None), "is_remote", False)
-        while True:
-            snap = backend.exec_poll(dialog, run_id)
-            if snap.get("unreachable"):
-                lost_at = lost_at or time.monotonic()
-                if time.monotonic() - lost_at < (POLL_GRACE_S if remote else POLL_GRACE_S / 10):
-                    yield ": keepalive\n\n"
-                    time.sleep(0.5)
-                    continue
-                snap["output"] = f"{last}\n{snap['output']}" if last else snap["output"]
-            else:
-                lost_at = None
-            out = snap.get("output", "")
-            if out != last:                              # push only when it changed
-                yield sse_message(Pre(out, cls="out"), event="msg")
-                last = out
-                last_beat = time.monotonic()
-            if snap.get("done"):
-                with _STATE_LOCK:
-                    code = _RUN_CODE.pop(run_id, None)   # one listener saves it, once
-                lost = snap.get("error") == "unknown run"        # the kernel restarted
-                if lost:
-                    out = "[output lost: the kernel no longer has this run]"
-                if code is not None and not (lost and m.output):
-                    backend.store_result(dialog, id, code, out, snap.get("rich") or [])
-                _clear_pending_run(dialog, id, run_id)
-                # 'reload' → the client refreshes #stream so the finished cell
-                # (rich plots, restored Run button) renders in its resting state.
-                yield sse_message(Div("reload"), event="done")
-                return
-            # Heartbeat: a cell that hangs producing NO output (e.g. `while True:
-            # pass`) otherwise never yields, so Starlette can't notice the client
-            # disconnected and this generator leaks a threadpool worker forever.
-            # A periodic SSE comment forces a send, which raises on a dead client
-            # and tears the stream down. EventSource ignores comment lines.
-            elif time.monotonic() - last_beat > 15:
-                yield ": keepalive\n\n"
-                last_beat = time.monotonic()
-            time.sleep(0.25)                             # ~4 polls/sec
+        # 'reload' → the client refreshes #stream so the finished cell (rich plots,
+        # restored Run button) and the one that runs now render.
+        yield sse_message(Div("reload"), event="done")
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @rt("/cell/stop", methods=["post"])
 def cell_stop(id: str):
-    """Interrupt a running code cell: raise KeyboardInterrupt in the kernel worker.
-    The cell's live EventSource then sees the run finish and reloads #stream."""
-    backend = STATE["backend"]
-    run_id = _pending_run_id(cur("dialog"), id)
-    if run_id and hasattr(backend, "exec_stop"):
-        backend.exec_stop(cur("dialog"), run_id)
-    return Div("", id=f"stop-{id}")                      # hx-swap="none": nothing to render
+    """Stop what this cell is doing: end the AI's answer, take a waiting cell out of the
+    queue, or interrupt a running one (KeyboardInterrupt in the kernel worker) and drop
+    the cells waiting for it. The cell's live EventSource sees it finish."""
+    backend, dialog = STATE["backend"], cur("dialog")
+    with _STATE_LOCK:
+        job, asked = _ANSWERS.get((dialog, id)), STATE.get("pending_stream") == (dialog, id)
+        if asked:
+            STATE["pending_stream"] = None
+    if job is not None or asked:
+        if job is not None:
+            job.stop()
+        return Stream() if job is None else Div("", id=f"stop-{id}")     # not swapped in
+    with _RUN_LOCK:
+        run_id = _pending_run_id(dialog, id)
+        q = _QUEUES.get(_qkey(backend, dialog))
+        if q is not None and id in q.ids and not run_id:
+            q.ids.remove(id)
+            q.total -= 1
+            return Stream()
+    if run_id:
+        _stop_run(backend, dialog, run_id)
+    return Stream()
+
+
+def _stop_run(backend, dialog: str, run_id: str) -> None:
+    _drop_queue(_qkey(backend, dialog), "Stopped.")      # first, so that none starts now
+    _STOPPING.add(run_id)
+    if hasattr(backend, "exec_stop"):
+        backend.exec_stop(dialog, run_id)
+
+
+@rt("/run/stop", methods=["post"])
+def run_stop():
+    """Stop Run all: the running cell and the ones waiting."""
+    backend, dialog = STATE["backend"], cur("dialog")
+    now = _running_in(backend, dialog)
+    if now is not None:
+        _stop_run(backend, dialog, now[1])
+    else:
+        _drop_queue(_qkey(backend, dialog), "Stopped.")
+    return Stream()
 
 
 @rt("/kernel/restart", methods=["post"])
@@ -4265,6 +4484,7 @@ def kernel_restart():
     the kernel's /reset endpoint, so the next run starts from a clean slate."""
     backend = STATE["backend"]
     dialog = cur("dialog")
+    _drop_queue(_qkey(backend, dialog))
     ok = backend.reset(dialog) if hasattr(backend, "reset") else True
     if ok:
         with _STATE_LOCK:                        # its running cell was stopped with it
@@ -4277,15 +4497,25 @@ def kernel_restart():
 
 @rt("/cell/run-all", methods=["post"])
 def cell_run_all():
-    """Run every code cell in the current dialog, top to bottom, sequentially —
-    reusing the blocking run path (a clean re-execution of the whole notebook)."""
+    """Run every code cell in the current dialog, top to bottom, until one fails. On the
+    kernel they go through the queue, after the cell that may be running now."""
     backend = STATE["backend"]
     dialog = cur("dialog")
-    for m in list(backend.messages(dialog)):
-        if m.msg_type == "code":
-            with _STATE_LOCK:       # an earlier run of this cell must not save over this one
-                _RUN_CODE.pop(STATE["pending_run"].get((dialog, m.id)), None)
-            backend.exec(dialog, m.id)
+    cells = [m.id for m in backend.messages(dialog) if m.msg_type == "code"]
+    if _exec_streams(backend):
+        with _RUN_LOCK:
+            key = _qkey(backend, dialog)
+            q = _QUEUES.get(key)
+            if cells and not (q is not None and q.every):    # pressed twice: once is enough
+                _QUEUES[key] = _Queue(cells, every=True)
+                if _running_in(backend, dialog) is None:
+                    _RUN_NOTES.pop(key, None)
+                    _run_next(key, backend)
+        return Stream()
+    for mid in cells:
+        with _STATE_LOCK:       # an earlier run of this cell must not save over this one
+            _RUN_CODE.pop(STATE["pending_run"].get((dialog, mid)), None)
+        backend.exec(dialog, mid)
     return Stream()
 
 
