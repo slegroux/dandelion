@@ -405,6 +405,11 @@ a.msglink:hover{border-bottom-style:solid}
    the width and keep the list scrollable rather than letting it run off-screen. */
 .copy-menu{min-width:140px;max-width:240px;max-height:280px;overflow:auto}
 .copy-menu .ins-item{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Run all: where it is, over the cells; or why it ended early */
+.run-bar{position:sticky;top:8px;z-index:20;align-self:center;margin:0 auto 10px;width:fit-content;max-width:100%;
+  display:flex;align-items:center;gap:10px;background:var(--panel);color:var(--ink);font-size:13px;
+  border:1px solid var(--line);border-radius:10px;padding:6px 12px;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+.run-where{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}
 /* one-shot confirmation banner after a cross-dialog copy */
 .flash{position:sticky;bottom:10px;align-self:center;margin:8px auto 0;width:fit-content;
   background:var(--ok-ink);color:var(--bg);font-size:13px;border-radius:8px;padding:7px 14px;

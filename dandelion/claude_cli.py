@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import threading
 import uuid
 
 from . import tools_config
@@ -615,6 +616,27 @@ def _errors(p) -> str:
         return ""
 
 
+# Set by a thread that wants the process of the turn it is about to run: on_start(process).
+TURN = threading.local()
+
+
+def announce(p) -> None:
+    fn = getattr(TURN, "on_start", None)
+    if fn is not None:
+        fn(p)
+
+
+def end(p) -> None:
+    """End a turn's process from another thread: asked to, then made to."""
+    try:
+        p.terminate()
+        t = threading.Timer(3, lambda: p.poll() is None and p.kill())
+        t.daemon = True
+        t.start()
+    except (AttributeError, OSError):
+        pass
+
+
 def _popen(cmd, cwd, env, stdin=None):
     """Streaming subprocess.Popen (one place for tests to patch). bufsize=1 makes
     the pipe line-buffered so each stream-json line is readable the moment Claude
@@ -661,6 +683,7 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
     except Exception as e:  # noqa: BLE001
         yield f"[Claude (Max plan) failed to run: {e}]"
         return
+    announce(p)
 
     final_sid, got_any, final_result = sid, False, None
     # readline() (not `for line in p.stdout`) avoids the iterator's read-ahead
@@ -706,6 +729,9 @@ def stream(dialog: str, content: str, context: str = "", model: str | None = Non
             _accrue(dialog, final_result)            # running token/cost tally
         else:                                        # failed turn: the next one starts fresh
             CLI_SESSIONS.pop(dialog, None)
+    except GeneratorExit:                        # stopped: its session holds half a turn
+        CLI_SESSIONS.pop(dialog, None)
+        raise
     finally:
         # If the SSE consumer abandons the generator (GeneratorExit on .close())
         # mid-stream, the loop above never finishes and the `claude -p` child would

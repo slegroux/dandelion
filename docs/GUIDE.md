@@ -226,7 +226,9 @@ differences:
 | Rich output | the IPython display protocol, ipywidgets | `_repr_png_`, `_repr_jpeg_`, `_repr_svg_`, `_repr_html_`, plus `_repr_audio_wav_` for sound (Dandelion's own hook) |
 | Sound | `IPython.display.Audio` (rendered as HTML) | an object whose `_repr_audio_wav_` returns a base64 WAV |
 | Magics, `!shell`, top-level `await` | yes | no |
-| Run a second cell meanwhile | queued | refused with a message; run it again once the first one ends or is stopped |
+| Run a second cell meanwhile | queued | queued ("Waiting to run", with a button to take it out); an error or Stop drops the cells still waiting, and says so |
+| Run all | queues every cell, stops at an error | the same; a bar over the cells shows how far it is, with a Stop |
+| Close the page during a run | the output is lost | the run goes on, its output is saved, and the queued cells follow |
 | Stop | an interrupt signal to the main thread | a `KeyboardInterrupt` raised in the cell's thread; it lands at the next Python step, so a call blocked inside C code finishes first |
 
 What this means for your code:
@@ -470,6 +472,9 @@ executed are inferred from the source where possible. Completion needs the
 targets don't offer it, and it's part of the `kernel` extra.
 
 #### The AI sees the notebook
+
+**Stop** next to an answer being written ends it; what has arrived stays, marked "stopped".
+It works for the models on your Claude or ChatGPT plan, not for the API-key ones.
 
 An *Ask AI* cell isn't answered in isolation — the
 **cells above it** (notes, code, code output, prior Q&A) are sent as context, so

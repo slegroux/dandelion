@@ -387,10 +387,67 @@ def a_long_run_does_not_freeze_the_page(pg, w):
     t = time.monotonic()
     pg.evaluate("() => fetch('/lease/status').then(r => r.text())")
     assert time.monotonic() - t < 2, "a request waited for the running cell"
-    send(pg, "1", "code")                                    # one run at a time, and it says so
-    expect(pg.locator("#flash")).to_contain_text("still running")
+    send(pg, "1", "code")                                    # one run at a time: it waits
+    expect(cell(pg, 2)).to_contain_text("Waiting to run")
     cell(pg, 1).get_by_role("button", name="Stop").click()
+    expect(pg.locator("#runNote")).to_contain_text("1 waiting cell not run")
     expect(pg.locator(".exec-live")).to_have_count(0)
+
+
+@step
+def cells_wait_their_turn_and_run_all_can_be_stopped(pg, w):
+    new_dialog(pg, w)
+    send(pg, "import time; time.sleep(1.5); print('fir' + 'st')", "code")
+    send(pg, "print('sec' + 'ond')", "code")
+    send(pg, "print('thi' + 'rd')", "code")
+    cell(pg, 1).get_by_role("button", name="Don't run").click()
+    expect(cell(pg, 2).locator(".out")).to_have_text("third")
+    expect(cell(pg, 0).locator(".out")).to_have_text("first")
+    expect(cell(pg, 1).locator(".out")).to_have_count(0)
+    run_all = pg.get_by_role("button", name="Run all")
+    run_all.click()
+    expect(pg.locator("#runBar")).to_contain_text("Running cell 1 of 3")
+    expect(cell(pg, 1).locator(".out")).to_have_text("second")
+    expect(pg.locator("#runBar")).to_have_count(0)
+    run_all.click()                                          # and again, stopped on the way
+    pg.locator("#runBar").get_by_role("button", name="Stop").click()
+    expect(pg.locator(".exec-live")).to_have_count(0)
+    expect(cell(pg, 0).locator(".out")).to_contain_text("KeyboardInterrupt")
+    send(pg, "1/0", "code")
+    expect(cell(pg, 3).locator(".out")).to_contain_text("ZeroDivisionError")
+    expect(pg.locator(".exec-live")).to_have_count(0)
+    send(pg, "print('nev' + 'er')", "code")
+    expect(cell(pg, 4).locator(".out")).to_have_text("never")
+    pg.wait_for_timeout(300)
+    run_all.click()
+    expect(pg.locator("#runNote")).to_have_text("Stopped at cell 4. 1 waiting cell not run.")
+
+
+@step
+def a_run_is_saved_with_the_page_closed(pg, w):
+    other = pg.context.new_page()
+    new_dialog(other, w)
+    send(other, "import time; time.sleep(1); print('ke' + 'pt')", "code")
+    url = other.url
+    other.close()
+    end = time.monotonic() + 8
+    while not any('"output": "kept"' in f.read_text() for f in (w.tmp / "data").rglob("*.json")):
+        assert time.monotonic() < end, "the result was not saved"
+        time.sleep(0.2)
+    pg.goto(url)
+    expect(cell(pg, 0).locator(".out")).to_have_text("kept")
+
+
+@step
+def an_answer_can_be_stopped(pg, w):
+    new_dialog(pg, w)
+    send(pg, "Explain", "prompt")
+    answer = cell(pg, 0)
+    expect(answer.locator(".bubble")).to_contain_text("asked")
+    answer.get_by_role("button", name="Stop").click()
+    expect(answer.locator(".answer")).to_contain_text("[stopped]")
+    expect(answer.locator(".answer")).not_to_contain_text("42")
+    expect(answer.get_by_role("button", name="Stop")).to_have_count(0)
 
 
 @step
