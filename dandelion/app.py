@@ -8,7 +8,9 @@ The whole point: the target switcher in the top-right flips between your laptop
 """
 from __future__ import annotations
 
+import base64
 import contextvars
+import functools
 import hmac
 import html
 import ipaddress
@@ -1241,9 +1243,32 @@ def _model_label(mid: str | None, default: str | None = None) -> str:
     return RETIRED_LABELS.get(mid) or modelslib.label(mid) or default or mid
 
 
-def _rich_view(item):
-    """Render one rich kernel output (plot/image/dataframe)."""
+# Outputs too big, or too lively, to be part of the page: it links to them (/cell/output).
+_LINKED = ("audio/wav", "video/mp4", "image/gif")
+
+
+def _runs_scripts(item) -> bool:
+    return (item.get("type") == "text/html" and isinstance(item.get("data"), str)
+            and re.search(r"<script\b", item["data"], re.I) is not None)
+
+
+def _rich_view(item, mid: str | None = None, n: int = 0):
+    """Render one rich kernel output (plot/image/dataframe): the n-th of cell `mid`."""
     t, data = item.get("type", ""), item.get("data", "")
+    if mid and isinstance(data, str) and (t in _LINKED or _runs_scripts(item)):
+        v = f"{hash(data) & 0xffffffffffffffff:x}"          # Python keeps a string's hash
+        url = f"/cell/output?dialog={quote(cur('dialog'))}&id={quote(mid)}&n={n}&v={v}"
+        key = {"data-media": f"{mid}:{n}:{v}"}              # media.js keeps it playing
+        if t == "audio/wav":
+            return Audio(controls=True, preload="metadata", src=url, cls="cell-audio", **key)
+        if t == "video/mp4":
+            return Video(controls=True, loop=True, autoplay=True, muted=True, playsinline=True,
+                         src=url, cls="cell-img", **key)
+        if t == "image/gif":
+            return Img(src=url, cls="cell-img")
+        # A page with scripts (an animation's player, an interactive chart) runs in a frame
+        # that can reach neither this page nor the network.
+        return Iframe(src=url, cls="cell-frame", sandbox="allow-scripts", title="Cell output")
     if t in ("image/png", "image/jpeg"):
         return Img(src=f"data:{t};base64,{data}", cls="cell-img")
     if t == "image/svg+xml":
@@ -1374,7 +1399,7 @@ def _output_views(m):
                            cls="who queued"))
         if m.output:
             out.append(Div(m.output, cls="out"))
-        out += [_rich_view(it) for it in m.rich]
+        out += [_rich_view(it, m.id, n) for n, it in enumerate(m.rich)]
     elif m.msg_type == "prompt":
         if _answer_pending(cur("dialog"), m.id):
             # Live answer: a vanilla EventSource (see STREAM_JS) connects to /stream
@@ -3225,6 +3250,7 @@ _LOCAL_HDRS = (
     Script(src="/vendor/placeholder.min.js"),
     Script(src="/vendor/show-hint.min.js"),     # Ctrl+Space completion dropdown
     Script(src="/static/js/drafts.js"),                            # keeps open editors across swaps
+    Script(src="/static/js/media.js"),                             # keeps sound playing across swaps
     Script(src="/static/js/comment.js"),                           # defines window.__toggleComment (Cmd/Ctrl+/)
     Script(src="/static/js/complete.js"),                          # defines window.__kernelHint
     Script(src="/static/js/stream_sel.js"),                        # Ask-AI bubble over dialog-stream selections
@@ -4822,6 +4848,62 @@ def cell_edit(id: str):
     bk, d = STATE["backend"], cur("dialog")
     m = _msg_by_id(bk, d, id)
     return _cell_edit(m, num=_cell_number(bk, d, id)) if m else Stream()
+
+
+@functools.lru_cache(maxsize=2)                  # a player asks for its file in pieces
+def _media_bytes(data: str) -> bytes:
+    return base64.b64decode(data)
+
+
+# Around an output that runs scripts. The signs stand in for the icon font that
+# matplotlib's animation player loads from the internet.
+_FRAME_HEAD = """<!doctype html><meta charset="utf-8"><style>
+body{margin:8px;font:14px system-ui,sans-serif;background:#fff;color:#111}
+.fa{font-style:normal}.fa-minus::before{content:"−"}.fa-plus::before{content:"+"}
+.fa-fast-backward::before{content:"⏮"}.fa-step-backward::before{content:"‹"}
+.fa-play::before{content:"▶"}.fa-pause::before{content:"❚❚"}
+.fa-step-forward::before{content:"›"}.fa-fast-forward::before{content:"⏭"}
+.fa-flip-horizontal{display:inline-block;transform:scaleX(-1)}</style>"""
+_FRAME_TAIL = """<script>(function(){
+  function say(){ parent.postMessage({dandelionHeight: document.documentElement.offsetHeight}, '*'); }
+  new ResizeObserver(say).observe(document.documentElement); say();
+})()</script>"""
+_FRAME_CSP = ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; "
+              "style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:")
+
+
+@rt("/cell/output", methods=["get"])
+def cell_output(dialog: str, id: str, n: int = 0, v: str = "", request=None):
+    """One sound, video, GIF or scripted page that a cell gave, as a file of its own. With
+    ranges: Safari plays nothing without them, and the others need them to jump ahead."""
+    from starlette.responses import PlainTextResponse, Response
+    m = _msg_by_id(STATE["backend"], dialog, id)
+    item = m.rich[n] if m is not None and 0 <= n < len(m.rich) else {}
+    t, data = item.get("type"), item.get("data")
+    if not isinstance(data, str) or not (t in _LINKED or _runs_scripts(item)):
+        return PlainTextResponse("not found", status_code=404)
+    same = v == f"{hash(data) & 0xffffffffffffffff:x}"      # else the cell ran again since
+    h = {"Cache-Control": "private, max-age=86400" if same else "no-store",
+         "X-Content-Type-Options": "nosniff"}
+    if t == "text/html":
+        return Response(_FRAME_HEAD + data + _FRAME_TAIL, media_type="text/html",
+                        headers=h | {"Content-Security-Policy": _FRAME_CSP})
+    try:
+        body = _media_bytes(data)
+    except ValueError:
+        return PlainTextResponse("not found", status_code=404)
+    h["Accept-Ranges"] = "bytes"
+    want = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", "") if request else "")
+    if not want or not any(want.groups()):
+        return Response(body, media_type=t, headers=h)
+    a, b = want.groups()
+    size = len(body)
+    start = int(a) if a else max(0, size - int(b))
+    end = min(int(b), size - 1) if a and b else size - 1
+    if start > end:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+    return Response(body[start:end + 1], status_code=206, media_type=t,
+                    headers=h | {"Content-Range": f"bytes {start}-{end}/{size}"})
 
 
 @rt("/cell/view")

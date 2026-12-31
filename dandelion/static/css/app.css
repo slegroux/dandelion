@@ -450,6 +450,8 @@ a.msglink:hover{border-bottom-style:solid}
 .cell-svg{margin-top:9px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:6px;overflow-x:auto}
 .cell-svg svg{max-width:100%;height:auto;display:block}
 .row.muted .cell-svg{opacity:.5}
+.cell-frame{display:block;width:100%;height:320px;margin-top:9px;background:#fff;border:1px solid var(--line);border-radius:8px}
+.cell-html audio,.cell-html video,.cell-html img{max-width:100%}
 .cell-html table{border-collapse:collapse}
 .cell-html th,.cell-html td{border:1px solid var(--line);padding:4px 9px;text-align:right}
 .cell-html th{background:var(--chip)}
